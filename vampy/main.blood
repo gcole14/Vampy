@@ -12,6 +12,7 @@ struct Live {
     /// Render offscreen, for tests and screenshots.
     offscreen: bool = false
     drawn_ns: u64 = 0
+    frame_ns: u64 = 15_000_000
     frames: u64 = 0
     pointer: ui.PointerCursor = .Default
     ime_x: f32 = -1.0
@@ -20,16 +21,13 @@ struct Live {
     home: str
 }
 
-/// Shortest time between frames while output is streaming.
-priv const FRAME_NS: u64 = 6_000_000
-
 fn Live.scale(l: Live) -> f32 needs { ui.WindowHost } {
     let s: f32 = if l.sh.window_display() is .Some(d) { d.scale } else { 1.0 }
     if l.offscreen { 2.0 } else if s >= 0.5 && s <= 8.0 { s } else { 1.0 }
 }
 
 /// Measures fonts again after a scale, size or family change.
-fn Live.refit(mut l: Live) needs { ui.WindowHost, ghostty.Lib } {
+fn Live.refit(mut l: Live) needs { ui.WindowHost, ghostty.Lib, Win } {
     if l.app.reload_fonts {
         let family = l.app.conf.font_family.clone()
         let fonts = load_fonts(mut l.sh, family, l.home)
@@ -41,11 +39,18 @@ fn Live.refit(mut l: Live) needs { ui.WindowHost, ghostty.Lib } {
     }
     l.app.reload_fonts = false
     l.app.refit = false
+    let next_rev = l.app.m.rev + 1
     l.app.m = measure(l.sh, l.app.conf, l.app.zoom, l.scale(), l.app.m.faces)
+    l.app.m.rev = next_rev
+    l.app.glyphs_stale = true
+    l.frame_ns = if l.offscreen { 6_000_000 } else {
+        let hz = monitor_refresh_hz(Win.hwnd_for_host(l.sh.host_handle()))
+        std.num.clamp<u64>(1_000_000_000 / hz.to_u64() - 1_000_000, 4_000_000, 16_000_000)
+    }
     l.app.relayout()
 }
 
-fn Live.resized(mut l: Live, w_pt: f32, h_pt: f32) needs { ui.WindowHost, ghostty.Lib } {
+fn Live.resized(mut l: Live, w_pt: f32, h_pt: f32) needs { ui.WindowHost, ghostty.Lib, Win } {
     let s = l.scale()
     l.app.w = std.f32.round(w_pt * s).to_i32()
     l.app.h = std.f32.round(h_pt * s).to_i32()
@@ -141,14 +146,14 @@ fn Live.on_event(mut l: Live, e: ui.engine.HostEvent, mut scratch: std.bytes.Byt
     if e.kind == EV_JOB { l.app.on_job(e.a.to_u32(), e.b.to_u32(), e.mods); return }
     match e.kind {
         2 => l.resized(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0),
-        3 => { l.app.mods = mods; l.app.on_move(x, y, e.t_ns) }
-        4 => { l.app.mods = mods; l.app.on_move(x, y, e.t_ns); l.app.on_down(button, e.t_ns) }
-        5 => { l.app.mods = mods; l.app.on_move(x, y, e.t_ns); l.app.on_up(button) }
-        6 => { l.app.mods = mods; l.app.on_wheel(e.b.to_f32() / 16.0) }
-        7 => l.app.on_key(e.a.to_u32(), e.b, mods, repeat),
-        8 => l.app.on_text(e.a.to_u32(), e.b.to_u32(), mods, repeat),
-        18 => l.app.on_key_up(e.a.to_u32(), e.b, mods),
-        14 => { l.app.mods = mods; l.app.find_link() }
+        3 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_move(x, y, e.t_ns) }
+        4 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_move(x, y, e.t_ns); l.app.on_down(button, e.t_ns) }
+        5 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_move(x, y, e.t_ns); l.app.on_up(button) }
+        6 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_wheel(e.b.to_f32() / 16.0) }
+        7 => { if mods != l.app.mods { l.app.cursor_stale = true }; l.app.on_key(e.a.to_u32(), e.b, mods, repeat) }
+        8 => { if mods != l.app.mods { l.app.cursor_stale = true }; l.app.on_text(e.a.to_u32(), e.b.to_u32(), mods, repeat) }
+        18 => { if mods != l.app.mods { l.app.cursor_stale = true }; l.app.on_key_up(e.a.to_u32(), e.b, mods) }
+        14 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.find_link() }
         12 | 13 => {
             let on = e.kind == 13
             if on != l.app.focused {
@@ -156,7 +161,11 @@ fn Live.on_event(mut l: Live, e: ui.engine.HostEvent, mut scratch: std.bytes.Byt
                 l.app.dirty = true
                 l.app.eaten.clear()
                 l.app.report_focus(l.app.focus_id(), on)
-                if on { l.app.chrome_stale = true; if l.app.focus_index() is .Some(i) { l.app.panes[i].bell = false } }
+                if on {
+                    l.app.chrome_stale = true
+                    l.app.tabs_stale = true
+                    if l.app.focus_index() is .Some(i) { l.app.panes[i].bell = false }
+                }
             }
         }
         15 | 16 => {
@@ -193,8 +202,11 @@ priv fn Live.settle(mut l: Live) needs { ui.WindowHost, ghostty.Lib, Win, std.sy
         if l.app.conf.problems.len() > 0 { l.app.say("vampy.conf ${l.app.conf.problems[0]}") }
     }
     l.app.tell_sizes()
-    let want = l.app.cursor()
-    if want != l.pointer && l.sh.set_cursor(want) { l.pointer = want }
+    if l.app.cursor_stale {
+        l.app.cursor_stale = false
+        let want = l.app.cursor()
+        if want != l.pointer && l.sh.set_cursor(want) { l.pointer = want }
+    }
 }
 
 struct Args {
@@ -276,6 +288,7 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
     scene.reserve_paint_text(2048)
     let io = Io.open()?
     let port = io.port
+    let quit_ev = io.quit_ev
     let base = io.base
     let host = sh.host_handle()
     let app = App { conf, conf_path, io, input: ghostty.Input.open()?, home, now: std.sys.Clock.now(), reload_fonts: true, refit: true }
@@ -291,14 +304,16 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
         h = std.f32.min(h, d.visible.lane(3))
     }
     l.sh.set_logical_size(w.to_u32(), h.to_u32())
-    l.resized(w, h)
+    l.app.w = std.f32.round(w * m.scale).to_i32()
+    l.app.h = std.f32.round(h * m.scale).to_i32()
+    l.scene.input_with(mut l.app, ui.Input.Resize { width: w, height: h }, paint, ignore)
     l.app.new_tab(start_dir(args.dir, l.app.home))
     l.app.watch_config()
     if args.problem.len() > 0 { l.app.say(args.problem) }
     else if l.app.conf.problems.len() > 0 { l.app.say("vampy.conf ${l.app.conf.problems[0]}") }
 
     scope {
-        let worker = fork { io_forward(port, base, host) }
+        let worker = fork { io_forward(port, base, host, quit_ev) }
         let id = std.hot.box_new<Live>(move l)
         run_loop(id, host, args)
         let done = std.hot.box_into_inner<Live>(id)
@@ -306,13 +321,14 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
         done.app.io.shut_down()
         done.sh.close()
         std.tasks.Task.join_ok(move worker)
+        done.app.io.close()
     }
     0
 }
 
 priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
-    let scratch = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.zeroed(BLOCK_CAP)
     let began = std.sys.Clock.now()
     let keys = args.keys.clone()
     let wait: u64 = 0
@@ -331,11 +347,11 @@ priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, gho
         if !l.app.quit { l.settle() }
         let age = l.app.now - l.drawn_ns
         if !l.app.quit && (l.app.dirty || l.app.refit || l.app.chrome_stale || l.sh.has_pending_submit()) {
-            if age >= FRAME_NS || n < 64 && !l.app.busy {
+            if age >= l.frame_ns || n < 64 && !l.app.busy {
                 l.frame()
                 l.drawn_ns = std.sys.Clock.now()
                 wait = if l.sh.has_pending_submit() { 1 } else { next }
-            } else { wait = std.num.min<u64>(next, (FRAME_NS - age + 999_999) / 1_000_000) }
+            } else { wait = std.num.min<u64>(next, (l.frame_ns - age + 999_999) / 1_000_000) }
         } else { wait = next }
         l.app.busy = false
         if args.shot.len() > 0 {

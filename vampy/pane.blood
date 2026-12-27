@@ -4,10 +4,11 @@ namespace vampy
 struct Pane {
     id: u32
     term: ghostty.Terminal
-    screen: ghostty.Screen = ghostty.Screen {}
+    screen: ghostty.Screen = ghostty.Screen.new()
     child: Option<Child> = .None
     /// Input waiting for the previous write to finish.
     outbox: std.bytes.Bytes = std.bytes.Bytes.new()
+    outbox_pos: u64 = 0
     writing: bool = false
     /// The pane's rectangle and its cell grid, in device pixels.
     area: Area = Area {}
@@ -29,6 +30,9 @@ struct Pane {
     /// When the program hid the cursor, or 0 while it is shown.
     hidden_ns: u64 = 0
     started_ns: u64
+    last_activity_ns: u64 = 0
+    compress_token: u64 = 0
+    compress_pending: bool = false
     /// Close at this time, or 0. Set once the shell has exited, leaving a moment for its last output.
     close_ns: u64 = 0
     exit_code: u32 = 0
@@ -52,18 +56,21 @@ priv const DRAIN_NS: u64 = 80_000_000
 /// A shell that fails sooner than this keeps its pane open, so the error can be read.
 priv const FAILED_START_NS: u64 = 2_000_000_000
 
-fn Pane.open(mut io: Io, id: u32, conf: Config, cwd: str, cols: u16, rows: u16, now: u64) -> Pane needs { Win, ghostty.Lib, std.sys.Env } fails { ghostty.VtError } {
+fn Pane.open(mut io: Io, id: u32, conf: Config, cwd: str, cols: u16, rows: u16, now: u64, command_override: str = "", resolved_app: str = "") -> Pane needs { Win, ghostty.Lib, std.sys.Env } fails { ghostty.VtError } {
     let term = ghostty.Terminal.open(ghostty.Options {
         cols, rows, scrollback_bytes: conf.scrollback, cursor: conf.cursor, cursor_blink: conf.cursor_blink
     }, conf.colors)?
-    let command = if conf.command.len() > 0 { conf.command.clone() } else { default_shell() }
+    let command = if command_override.len() > 0 { command_override.clone() }
+        else if conf.command.len() > 0 { conf.command.clone() }
+        else { default_shell() }
     let how = Launch {
         command: if conf.shell_integration { with_integration(command) } else { command.clone() }
+        resolved_app: resolved_app.clone()
         cwd: if is_dir(cwd) { cwd.clone() } else { "" }
         env: shell_env(command, conf.shell_integration)
         cols, rows
     }
-    let pane = Pane { id, term, told: (cols, rows), title: program_stem(command), cwd: how.cwd.clone(), started_ns: now }
+    let pane = Pane { id, term, told: (cols, rows), title: program_stem(command), cwd: how.cwd.clone(), started_ns: now, last_activity_ns: now }
     let problem = ""
     try {
         let child = Child.spawn(io, id, how)?
@@ -94,15 +101,15 @@ fn Pane.close(move p: Pane) needs { Win, ghostty.Lib } {
 
 /// Sends whatever is queued in `outbox`, one block at a time so bytes cannot be reordered.
 fn Pane.flush(mut p: Pane, mut io: Io) needs { Win } {
-    if p.writing || p.outbox.len() == 0 { return }
-    let h: u64 = if p.child is .Some(c) { c.input } else { p.outbox.clear(); return }
-    let n = io.write(p.id, h, p.outbox.view_of())
-    if n == 0 { p.outbox.clear(); return }
+    if p.writing || p.outbox_pos >= p.outbox.len() { return }
+    let h: u64 = if p.child is .Some(c) { c.input } else { p.outbox.clear(); p.outbox_pos = 0; return }
+    let n = io.write(p.id, h, p.outbox.view_range(p.outbox_pos, p.outbox.len()))
+    if n == 0 { p.outbox.clear(); p.outbox_pos = 0; return }
     p.writing = true
-    if n == p.outbox.len() { p.outbox.clear() } else {
-        let rest = std.bytes.Bytes.with_capacity(p.outbox.len() - n)
-        rest.push_bytes(p.outbox.view_range(n, p.outbox.len()))
-        p.outbox = rest
+    p.outbox_pos += n
+    if p.outbox_pos >= p.outbox.len() {
+        p.outbox.clear()
+        p.outbox_pos = 0
     }
 }
 
@@ -168,12 +175,9 @@ priv fn empty_rows(s: ghostty.Screen) -> u64 {
 }
 
 priv fn is_clear(seq: [u8]) -> bool {
-    for known in ["2J", "?1049h", "?1049l"] {
-        if seq.len() != known.len() { continue }
-        let bytes = std.bytes.of_str(known)
-        let same = true
-        for i in 0..seq.len() { if seq[i] != (bytes.get(i) ?? 0) { same = false } }
-        if same { return true }
+    if seq.len() == 2 { return seq[0] == '2' && seq[1] == 'J' }
+    if seq.len() == 6 {
+        return seq[0] == '?' && seq[1] == '1' && seq[2] == '0' && seq[3] == '4' && seq[4] == '9' && (seq[5] == 'h' || seq[5] == 'l')
     }
     false
 }
@@ -181,6 +185,7 @@ priv fn is_clear(seq: [u8]) -> bool {
 /// Parses output from the shell, and notes whether it stops in the middle of a repaint. Returns true
 /// when there is a picture to draw now.
 fn Pane.take_output(mut p: Pane, data: [u8], now: u64) -> bool needs { ghostty.Lib } {
+    p.last_activity_ns = now
     let tail = tail_of(data)
     // The next repaint begins while the last one was still held back: keep that finished picture.
     let finished = tail.cleared && p.painted && p.cleared_ns != 0 && now < p.ready_ns()
@@ -241,22 +246,65 @@ fn Pane.pointer(p: Pane, m: Metrics, x: i32, y: i32, t_ns: u64, rectangle: bool)
     ghostty.Pointer { x: (x - p.grid.x).to_f64(), y: (y - p.grid.y).to_f64(), col, row: row.to_u32(), t_ns, rectangle }
 }
 
+priv fn fill_row_cells(row: ghostty.Row, cols: u64, mut out: Vec<u32>, base: u64) {
+    for r in row.runs {
+        let at = base + r.col.to_u64()
+        let single = r.to - r.from != r.cols.to_u32()
+        for c: u32 in row.text[r.from.to_u64()..r.to.to_u64()].chars() {
+            if at < base + cols && at < out.len() { out[at] = if c == 32 { 0 } else { c } }
+            if single { break }
+            at += 1
+        }
+    }
+}
+
+priv fn row_edge_is_url(row: ghostty.Row, target_col: u16) -> bool {
+    for r in row.runs {
+        if target_col < r.col || target_col >= r.col + r.cols { continue }
+        let single = r.to - r.from != r.cols.to_u32()
+        if single {
+            if target_col != r.col { return false }
+            for c: u32 in row.text[r.from.to_u64()..r.to.to_u64()].chars() { return is_url_char(c) }
+            return false
+        }
+        let off = r.from.to_u64() + (target_col - r.col).to_u64()
+        if off < row.text.len() {
+            for c: u32 in row.text[off..off + 1].chars() { return is_url_char(c) }
+        }
+        return false
+    }
+    false
+}
+
+/// Scans only the hovered row (and adjacent wrapped rows when URL characters touch an edge).
+fn url_at_row(s: ghostty.Screen, row: u64, col: u16) -> Option<(str, u64, u64)> {
+    let cols = s.cols.to_u64()
+    if row >= s.rows.len() || cols == 0 || col >= s.cols { return .None }
+    let last_col = s.cols - 1
+    let top = row
+    while top > 0 && row - top < 16 && row_edge_is_url(s.rows[top], 0) && row_edge_is_url(s.rows[top - 1], last_col) {
+        top -= 1
+    }
+    let bot = row
+    while bot + 1 < s.rows.len() && bot - row < 16 && row_edge_is_url(s.rows[bot], last_col) && row_edge_is_url(s.rows[bot + 1], 0) {
+        bot += 1
+    }
+    let cells: Vec<u32> = Vec.filled((bot - top + 1) * cols, 0)
+    for y in top..(bot + 1) {
+        fill_row_cells(s.rows[y], cols, mut cells, (y - top) * cols)
+    }
+    let local_at = (row - top) * cols + col.to_u64()
+    match url_at(cells, local_at) {
+        .Some(u) => .Some((u.0, top * cols + u.1, top * cols + u.2)),
+        .None => .None,
+    }
+}
+
 /// The viewport as one code point per cell, 0 where a cell is blank or is the tail of a wide one.
 fn screen_cells(s: ghostty.Screen) -> Vec<u32> {
     let cols = s.cols.to_u64()
     let out: Vec<u32> = Vec.filled(cols * s.rows.len(), 0)
-    for y in 0..s.rows.len() {
-        for r in s.rows[y].runs {
-            let at = y * cols + r.col.to_u64()
-            // A cluster, or a character that is not ASCII, stands in its first cell alone.
-            let single = r.to - r.from != r.cols.to_u32()
-            for c: u32 in s.rows[y].text[r.from.to_u64()..r.to.to_u64()].chars() {
-                if at < (y + 1) * cols && at < out.len() { out[at] = if c == 32 { 0 } else { c } }
-                if single { break }
-                at += 1
-            }
-        }
-    }
+    for y in 0..s.rows.len() { fill_row_cells(s.rows[y], cols, mut out, y * cols) }
     out
 }
 

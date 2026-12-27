@@ -39,51 +39,55 @@ enum Action {
 
 struct Command { action: Action, name: str, label: str }
 
+priv const COMMANDS: [(Action, str, str); 42] = [
+    (.NewTab, "new_tab", "new tab"),
+    (.NewWindow, "new_window", "new window"),
+    (.Close, "close", "close pane"),
+    (.CloseTab, "close_tab", "close tab"),
+    (.NextTab, "next_tab", "next tab"),
+    (.PrevTab, "previous_tab", "previous tab"),
+    (.LastTab, "last_tab", "last tab"),
+    (.MoveTab { by: -1 }, "move_tab_left", "move tab left"),
+    (.MoveTab { by: 1 }, "move_tab_right", "move tab right"),
+    (.SplitRight, "split_right", "split right"),
+    (.SplitDown, "split_down", "split down"),
+    (.Focus { dir: .Left }, "focus_left", "focus pane on the left"),
+    (.Focus { dir: .Right }, "focus_right", "focus pane on the right"),
+    (.Focus { dir: .Up }, "focus_up", "focus pane above"),
+    (.Focus { dir: .Down }, "focus_down", "focus pane below"),
+    (.Resize { dir: .Left }, "resize_left", "move divider left"),
+    (.Resize { dir: .Right }, "resize_right", "move divider right"),
+    (.Resize { dir: .Up }, "resize_up", "move divider up"),
+    (.Resize { dir: .Down }, "resize_down", "move divider down"),
+    (.Equalize, "equalize_splits", "make splits equal"),
+    (.Zoom, "toggle_split_zoom", "zoom pane"),
+    (.Copy, "copy", "copy"),
+    (.Paste, "paste", "paste"),
+    (.SelectAll, "select_all", "select all"),
+    (.Find, "find", "find"),
+    (.ScrollPage { by: -1 }, "scroll_page_up", "scroll up a page"),
+    (.ScrollPage { by: 1 }, "scroll_page_down", "scroll down a page"),
+    (.ScrollLine { by: -1 }, "scroll_line_up", "scroll up a line"),
+    (.ScrollLine { by: 1 }, "scroll_line_down", "scroll down a line"),
+    (.ScrollTop, "scroll_to_top", "scroll to top"),
+    (.ScrollBottom, "scroll_to_bottom", "scroll to bottom"),
+    (.Prompt { by: -1 }, "previous_prompt", "jump to previous prompt"),
+    (.Prompt { by: 1 }, "next_prompt", "jump to next prompt"),
+    (.ClearScreen, "clear_screen", "clear screen and history"),
+    (.FontSize { by: 1 }, "increase_font_size", "larger text"),
+    (.FontSize { by: -1 }, "decrease_font_size", "smaller text"),
+    (.FontReset, "reset_font_size", "reset text size"),
+    (.Palette, "command_palette", "command palette"),
+    (.OpenConfig, "open_config", "open config file"),
+    (.ReloadConfig, "reload_config", "reload config"),
+    (.Fullscreen, "toggle_fullscreen", "full screen"),
+    (.Quit, "quit", "quit"),
+]
+
 /// Config names (after Ghostty's where one exists) and palette labels.
 fn commands() -> Vec<Command> {
-    let out: Vec<Command> = []
-    out.push(Command { action: .NewTab, name: "new_tab", label: "new tab" })
-    out.push(Command { action: .NewWindow, name: "new_window", label: "new window" })
-    out.push(Command { action: .Close, name: "close", label: "close pane" })
-    out.push(Command { action: .CloseTab, name: "close_tab", label: "close tab" })
-    out.push(Command { action: .NextTab, name: "next_tab", label: "next tab" })
-    out.push(Command { action: .PrevTab, name: "previous_tab", label: "previous tab" })
-    out.push(Command { action: .LastTab, name: "last_tab", label: "last tab" })
-    out.push(Command { action: .MoveTab { by: -1 }, name: "move_tab_left", label: "move tab left" })
-    out.push(Command { action: .MoveTab { by: 1 }, name: "move_tab_right", label: "move tab right" })
-    out.push(Command { action: .SplitRight, name: "split_right", label: "split right" })
-    out.push(Command { action: .SplitDown, name: "split_down", label: "split down" })
-    out.push(Command { action: .Focus { dir: .Left }, name: "focus_left", label: "focus pane on the left" })
-    out.push(Command { action: .Focus { dir: .Right }, name: "focus_right", label: "focus pane on the right" })
-    out.push(Command { action: .Focus { dir: .Up }, name: "focus_up", label: "focus pane above" })
-    out.push(Command { action: .Focus { dir: .Down }, name: "focus_down", label: "focus pane below" })
-    out.push(Command { action: .Resize { dir: .Left }, name: "resize_left", label: "move divider left" })
-    out.push(Command { action: .Resize { dir: .Right }, name: "resize_right", label: "move divider right" })
-    out.push(Command { action: .Resize { dir: .Up }, name: "resize_up", label: "move divider up" })
-    out.push(Command { action: .Resize { dir: .Down }, name: "resize_down", label: "move divider down" })
-    out.push(Command { action: .Equalize, name: "equalize_splits", label: "make splits equal" })
-    out.push(Command { action: .Zoom, name: "toggle_split_zoom", label: "zoom pane" })
-    out.push(Command { action: .Copy, name: "copy", label: "copy" })
-    out.push(Command { action: .Paste, name: "paste", label: "paste" })
-    out.push(Command { action: .SelectAll, name: "select_all", label: "select all" })
-    out.push(Command { action: .Find, name: "find", label: "find" })
-    out.push(Command { action: .ScrollPage { by: -1 }, name: "scroll_page_up", label: "scroll up a page" })
-    out.push(Command { action: .ScrollPage { by: 1 }, name: "scroll_page_down", label: "scroll down a page" })
-    out.push(Command { action: .ScrollLine { by: -1 }, name: "scroll_line_up", label: "scroll up a line" })
-    out.push(Command { action: .ScrollLine { by: 1 }, name: "scroll_line_down", label: "scroll down a line" })
-    out.push(Command { action: .ScrollTop, name: "scroll_to_top", label: "scroll to top" })
-    out.push(Command { action: .ScrollBottom, name: "scroll_to_bottom", label: "scroll to bottom" })
-    out.push(Command { action: .Prompt { by: -1 }, name: "previous_prompt", label: "jump to previous prompt" })
-    out.push(Command { action: .Prompt { by: 1 }, name: "next_prompt", label: "jump to next prompt" })
-    out.push(Command { action: .ClearScreen, name: "clear_screen", label: "clear screen and history" })
-    out.push(Command { action: .FontSize { by: 1 }, name: "increase_font_size", label: "larger text" })
-    out.push(Command { action: .FontSize { by: -1 }, name: "decrease_font_size", label: "smaller text" })
-    out.push(Command { action: .FontReset, name: "reset_font_size", label: "reset text size" })
-    out.push(Command { action: .Palette, name: "command_palette", label: "command palette" })
-    out.push(Command { action: .OpenConfig, name: "open_config", label: "open config file" })
-    out.push(Command { action: .ReloadConfig, name: "reload_config", label: "reload config" })
-    out.push(Command { action: .Fullscreen, name: "toggle_fullscreen", label: "full screen" })
-    out.push(Command { action: .Quit, name: "quit", label: "quit" })
+    let out: Vec<Command> = Vec.with_capacity(COMMANDS.len())
+    for c in COMMANDS { out.push(Command { action: c.0, name: c.1.clone(), label: c.2.clone() }) }
     out
 }
 
@@ -92,7 +96,7 @@ fn parse_action(name: str) -> Option<Action> {
         let n = std.text.parse_u64(name["goto_tab_".len()..]) ?? 0
         return if n >= 1 && n <= 9 { .Some(.Tab { n: n.to_u8() }) } else { .None }
     }
-    for c in commands() { if c.name == name { return .Some(c.action) } }
+    for c in COMMANDS { if c.1 == name { return .Some(c.0) } }
     .None
 }
 

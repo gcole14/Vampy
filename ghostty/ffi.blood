@@ -144,6 +144,10 @@ priv struct CSelectionBuffer { ptr: u64, cap: u64, len: u64 = 0 }
 
 @derive(Copy)
 @repr(C)
+priv struct CCellsView { ptr: u64 = 0, len: u64 = 0 }
+
+@derive(Copy)
+@repr(C)
 priv struct CNotification { title: CString, body: CString }
 
 @derive(Copy)
@@ -198,7 +202,10 @@ pub extern service Lib {
     priv fn get_mode(t: Handle, data: i32, mut out: CMode) -> i32 = "ghostty_terminal_get"
     priv fn get_selection(t: Handle, data: i32, mut out: CSelection) -> i32 = "ghostty_terminal_get"
     priv fn select_all(t: Handle, mut out: CSelection) -> i32 = "ghostty_terminal_select_all"
+    priv fn grid_ref_cell(r: GridRef, mut out: u64) -> i32 = "ghostty_grid_ref_cell"
     priv fn grid_ref_uri(r: GridRef, @ptr mut buf: [u8], len: u64, mut written: u64) -> i32 = "ghostty_grid_ref_hyperlink_uri"
+    priv fn compress(t: Handle, mode: i32, mut out: i32) -> i32 = "ghostty_terminal_compress"
+    priv fn compression_activity(t: Handle, mut out: u64) -> i32 = "ghostty_terminal_compression_activity"
 
     // Render state
     priv fn state_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_render_state_new"
@@ -213,21 +220,15 @@ pub extern service Lib {
     priv fn rows_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_render_state_row_iterator_new"
     priv fn rows_free(it: Handle) = "ghostty_render_state_row_iterator_free"
     priv fn rows_next(it: Handle) -> bool = "ghostty_render_state_row_iterator_next"
-    priv fn row_u8(it: Handle, data: i32, mut out: u8) -> i32 = "ghostty_render_state_row_get"
+    priv fn rows_next_dirty(it: Handle, mut y: u16) -> bool = "ghostty_render_state_row_iterator_next_dirty"
     priv fn row_u64(it: Handle, data: i32, mut out: u64) -> i32 = "ghostty_render_state_row_get"
+    priv fn row_cells_raw(it: Handle, data: i32, mut out: CCellsView) -> i32 = "ghostty_render_state_row_get"
     priv fn row_selection(it: Handle, data: i32, mut out: CRowSelection) -> i32 = "ghostty_render_state_row_get"
     priv fn cells_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_render_state_row_cells_new"
     priv fn cells_free(c: Handle) = "ghostty_render_state_row_cells_free"
-    priv fn cells_next(c: Handle) -> bool = "ghostty_render_state_row_cells_next"
-    priv fn cells_u64(c: Handle, data: i32, mut out: u64) -> i32 = "ghostty_render_state_row_cells_get"
-    priv fn cells_u32(c: Handle, data: i32, mut out: u32) -> i32 = "ghostty_render_state_row_cells_get"
-    priv fn cells_rgb(c: Handle, data: i32, mut out: Rgb) -> i32 = "ghostty_render_state_row_cells_get"
+    priv fn cells_select(c: Handle, x: u16) -> i32 = "ghostty_render_state_row_cells_select"
     priv fn cells_style(c: Handle, data: i32, mut out: CStyle) -> i32 = "ghostty_render_state_row_cells_get"
     priv fn cells_utf8(c: Handle, data: i32, mut out: CBuffer) -> i32 = "ghostty_render_state_row_cells_get"
-    priv fn cell_u32(cell: u64, data: i32, mut out: u32) -> i32 = "ghostty_cell_get"
-    priv fn cell_i32(cell: u64, data: i32, mut out: i32) -> i32 = "ghostty_cell_get"
-    priv fn cell_u16(cell: u64, data: i32, mut out: u16) -> i32 = "ghostty_cell_get"
-    priv fn cell_u8(cell: u64, data: i32, mut out: u8) -> i32 = "ghostty_cell_get"
 
     // Selection gestures and formatting
     priv fn gesture_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_selection_gesture_new"
@@ -290,6 +291,7 @@ pub extern service Lib {
 
     /// Copies borrowed C memory into a Blood buffer.
     priv fn copy_bytes(@ptr mut into: [u8], from: Option<Addr>, len: u64) = "RtlMoveMemory"
+    priv fn copy_u64s(@ptr mut into: [u64], from: Option<Addr>, len: u64) = "RtlMoveMemory"
     priv fn copy_selections(@ptr mut into: [CSelection], from: Option<Addr>, len: u64) = "RtlMoveMemory"
     priv fn copy_contents(mut into: CClipboardContent, from: Option<Addr>, len: u64) = "RtlMoveMemory"
 
@@ -298,6 +300,7 @@ pub extern service Lib {
     priv fn search_free(s: Handle) = "ghostty_search_free"
     priv fn search_run(s: Handle) -> i32 = "ghostty_search_run"
     priv fn search_feed(s: Handle) -> i32 = "ghostty_search_feed"
+    priv fn search_tick(s: Handle, mut status: i32) -> i32 = "ghostty_search_tick"
     priv fn search_next(s: Handle) -> i32 = "ghostty_search_select_next"
     priv fn search_prev(s: Handle) -> i32 = "ghostty_search_select_prev"
     priv fn search_needle(s: Handle, opt: i32, v: Option<CString>) -> i32 = "ghostty_search_set"

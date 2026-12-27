@@ -6,12 +6,16 @@ struct Tab {
     focus: u32
     /// Show only the focused pane.
     zoom: bool = false
+    /// Cached title bar state so painting does not walk trees or allocate strings.
+    label: str = ""
+    bell: bool = false
+    progress: ghostty.Progress = .None
 }
 
 /// A panel that takes over the keyboard.
 enum Overlay {
     None
-    Palette { query: str, pick: u64 }
+    Palette { query: str, pick: u64, matches: Vec<Command> }
     /// A paste that could run commands, waiting for a yes.
     Confirm { text: str }
 }
@@ -23,6 +27,11 @@ struct Finder {
     matches: Vec<ghostty.Match> = []
     total: u64 = 0
     index: Option<u64> = .None
+    dirty: bool = true
+    searching: bool = false
+    rev: u64 = 0
+    last_grid_rev: u64 = 0
+    last_scroll_offset: u64 = 0
 }
 
 /// What the held mouse button is doing.
@@ -39,6 +48,9 @@ enum Drag {
 
 @derive(Copy, Eq)
 enum Hover { None, Tab { i: u64 }, TabClose { i: u64 }, Plus }
+
+@derive(Copy, Eq)
+priv struct LinkKey { pane: u32 = 0, col: u16 = 0, row: u16 = 0, grid_rev: u64 = 0 }
 
 struct Toast { text: str, until_ns: u64 }
 
@@ -75,14 +87,23 @@ struct App {
     mods: u16 = 0
     /// Web address under the pointer while Ctrl is held: pane, first cell, end cell.
     link: Option<(u32, u64, u64)> = .None
+    link_checked: LinkKey = LinkKey {}
     preedit: str = ""
     /// Scancodes whose press was a shortcut, so their release is not sent on.
     eaten: Vec<i32> = []
     home: str = ""
+    shell_cache: Option<(str, str)> = .None
     blink_on: bool = true
     blink_ns: u64 = 0
     beep_ns: u64 = 0
     now: u64 = 0
+    /// Revision counters for memoized drawing and cached state.
+    conf_rev: u64 = 0
+    bar_rev: u64 = 0
+    tabs_stale: bool = true
+    cursor_stale: bool = true
+    glyphs_stale: bool = true
+    compress_supported: bool = true
     /// Something on screen changed.
     dirty: bool = true
     /// Titlebar regions or the window title need to go to the host.
@@ -108,6 +129,9 @@ priv const CAPTION: f32 = 138.0
 priv const TAB_MAX: f32 = 220.0
 priv const TOAST_NS: u64 = 5_000_000_000
 priv const BLINK_NS: u64 = 530_000_000
+priv const COMPRESS_IDLE_NS: u64 = 3_000_000_000
+priv const COMPRESS_STEP_NS: u64 = 50_000_000
+priv const FIND_BUDGET_NS: u64 = 2_000_000
 
 fn App.px(a: App, pt: f32) -> i32 { std.f32.round(pt * a.m.scale).to_i32() }
 
@@ -128,6 +152,10 @@ fn App.say(mut a: App, text: str) {
 fn App.relayout(mut a: App) needs { ghostty.Lib } {
     a.dirty = true
     a.chrome_stale = true
+    a.tabs_stale = true
+    a.bar_rev += 1
+    a.cursor_stale = true
+    a.glyphs_stale = true
     a.placed.clear()
     a.dividers.clear()
     a.tab_areas.clear()
@@ -154,7 +182,8 @@ fn App.relayout(mut a: App) needs { ghostty.Lib } {
         a.placed = placed
         a.dividers = lines
     }
-    for p in a.placed.clone() {
+    for k in 0..a.placed.len() {
+        let p = a.placed[k]
         if a.find_pane(p.pane) is .Some(i) { a.panes[i].fit(p.area, a.m) }
     }
 }
@@ -172,13 +201,28 @@ fn App.next_dir(a: App) -> str needs { Win, ghostty.Lib } {
     if is_dir(a.conf.directory) { a.conf.directory.clone() } else { a.home.clone() }
 }
 
+fn App.resolve_shell(mut a: App) -> (str, str) needs { Win, std.sys.Env } {
+    let raw = a.conf.command
+    if a.shell_cache is .Some(sc) && sc.0 == raw && is_file(sc.1) {
+        if raw.len() > 0 { return (raw.clone(), sc.1.clone()) }
+        let stem = program_stem(sc.1)
+        let cmd = if stem == "pwsh" || stem == "powershell" { "\"${sc.1}\" -NoLogo" } else { "\"${sc.1}\"" }
+        return (cmd, sc.1.clone())
+    }
+    let command = if raw.len() > 0 { raw.clone() } else { default_shell() }
+    let exe = find_program(first_word(command)) ?? ""
+    if exe.len() > 0 { a.shell_cache = .Some((raw.clone(), exe.clone())) }
+    (command, exe)
+}
+
 fn App.spawn(mut a: App, cwd: str, area: Area) -> Option<u32> needs { Win, ghostty.Lib, std.sys.Env } {
     let id = a.next_id
     a.next_id += 1
     let cols = std.num.clamp<i32>((area.w - 2 * a.m.pad) / a.m.cell_w, 2, 2000).to_u16()
     let rows = std.num.clamp<i32>((area.h - 2 * a.m.pad) / a.m.cell_h, 1, 1000).to_u16()
+    let (cmd, exe) = a.resolve_shell()
     try {
-        a.panes.push(Pane.open(mut a.io, id, a.conf, cwd, cols, rows, a.now)?)
+        a.panes.push(Pane.open(mut a.io, id, a.conf, cwd, cols, rows, a.now, cmd, exe)?)
         .Some(id)
     } catch { _ => { a.say("could not create a terminal"); .None } }
 }
@@ -204,7 +248,10 @@ fn App.focus_moved(mut a: App, old: u32) needs { ghostty.Lib, Win } {
     let id = a.focus_id()
     a.dirty = true
     a.chrome_stale = true
+    a.tabs_stale = true
+    a.cursor_stale = true
     a.link = .None
+    a.link_checked = LinkKey {}
     a.preedit = ""
     if a.find_pane(id) is .Some(i) { a.panes[i].bell = false }
     if id == old { return }
@@ -291,12 +338,12 @@ fn App.on_output(mut a: App, block: u32, pane: u32, n: u64, error: u32, mut scra
         if a.panes[i].alive() && a.panes[i].close_ns == 0 { a.panes[i].close_ns = a.now + DRAIN_NS }
         return
     }
-    a.io.take_bytes(block, n, mut scratch)
+    let got = a.io.read_into(block, n, mut scratch)
     let h: u64 = if a.panes[i].child is .Some(c) { c.output } else { 0 }
     // Read ahead while this block is being parsed.
     if h == 0 || !a.io.read(h, block) { a.io.release(block) }
-    let ready = a.panes[i].take_output(scratch.view_of(), a.now)
-    if n > 16_384 { a.busy = true }
+    let ready = a.panes[i].take_output(scratch.view_range(0, got), a.now)
+    if got > 16_384 { a.busy = true }
     if a.panes[i].close_ns != 0 { a.panes[i].close_ns = a.now + DRAIN_NS }
     a.act_on(i)
     if a.placed.any(|p| p.pane == pane) && ready { a.dirty = true }
@@ -314,21 +361,22 @@ priv fn App.act_on(mut a: App, i: u64) needs { Win, ghostty.Lib } {
     if fx.title_changed {
         a.panes[i].title = clean_label(a.panes[i].term.title())
         a.chrome_stale = true
+        a.tabs_stale = true
         a.dirty = true
     }
     if fx.pwd_changed {
         let path = report_to_path(a.panes[i].term.pwd())
-        if path.len() > 0 && path != a.panes[i].cwd { a.panes[i].cwd = path; a.dirty = true }
+        if path.len() > 0 && path != a.panes[i].cwd { a.panes[i].cwd = path; a.tabs_stale = true; a.dirty = true }
     }
     if fx.bell {
-        if !front || !a.focused { a.panes[i].bell = true; a.dirty = true }
+        if !front || !a.focused { a.panes[i].bell = true; a.tabs_stale = true; a.dirty = true }
         if a.now > a.beep_ns { let _ = Win.message_beep(0); a.beep_ns = a.now + 250_000_000 }
     }
-    if fx.progress is .Some(p) { a.panes[i].progress = p; a.dirty = true }
+    if fx.progress is .Some(p) { a.panes[i].progress = p; a.tabs_stale = true; a.dirty = true }
     if fx.clipboard is .Some(text) { a.want_copy = .Some(text.clone()) }
     if fx.notification is .Some(n) {
         a.say(clean_label(if n.title.len() > 0 && n.body.len() > 0 { "${n.title}: ${n.body}" } else { "${n.title}${n.body}" }))
-        if !front { a.panes[i].bell = true }
+        if !front { a.panes[i].bell = true; a.tabs_stale = true }
     }
 }
 
@@ -366,10 +414,14 @@ const IDLE_MS: u64 = 60_000
 fn App.tick(mut a: App) -> u64 needs { Win, ghostty.Lib } {
     let next: u64 = a.now + IDLE_MS * 1_000_000
     if a.reload_ns != 0 { next = std.num.min<u64>(next, std.num.max<u64>(a.reload_ns, a.now)) }
-    for p in a.panes.map(|p| (p.id, p.close_ns)) {
-        if p.1 == 0 { continue }
-        if a.now < p.1 { next = std.num.min<u64>(next, p.1); continue }
-        a.shell_ended(p.0)
+    let expired: Vec<u32> = []
+    for k in 0..a.panes.len() {
+        let cn = a.panes[k].close_ns
+        if cn == 0 { continue }
+        if a.now < cn { next = std.num.min<u64>(next, cn) } else { expired.push(a.panes[k].id) }
+    }
+    for eid in expired {
+        a.shell_ended(eid)
         if a.quit { return 0 }
     }
     for i in 0..a.panes.len() {
@@ -377,6 +429,10 @@ fn App.tick(mut a: App) -> u64 needs { Win, ghostty.Lib } {
         let at = a.panes[i].wake_ns(a.now)
         if at == 0 || !a.placed.any(|p| p.pane == id) { continue }
         if a.now >= at { a.dirty = true } else { next = std.num.min<u64>(next, at) }
+    }
+    if a.finder is .Some(f) && f.searching {
+        a.dirty = true
+        next = std.num.min<u64>(next, a.now + FIND_BUDGET_NS)
     }
     if a.toast is .Some(t) {
         if a.now >= t.until_ns { a.toast = .None; a.dirty = true } else { next = std.num.min<u64>(next, t.until_ns) }
@@ -394,6 +450,31 @@ fn App.tick(mut a: App) -> u64 needs { Win, ghostty.Lib } {
         if a.now >= a.blink_ns { a.blink_on = !a.blink_on; a.blink_ns = a.now + BLINK_NS; a.dirty = true }
         next = std.num.min<u64>(next, a.blink_ns)
     } else if !a.blink_on { a.blink_on = true; a.dirty = true }
+    if a.compress_supported {
+        for i in 0..a.panes.len() {
+            let id = a.panes[i].id
+            let visible = a.placed.any(|p| p.pane == id)
+            let idle_at = a.panes[i].last_activity_ns + COMPRESS_IDLE_NS
+            if visible && a.now < idle_at {
+                next = std.num.min<u64>(next, idle_at)
+                continue
+            }
+            let tok = a.panes[i].term.compression_activity()
+            if a.panes[i].compress_pending || tok != a.panes[i].compress_token {
+                match a.panes[i].term.compress(false) {
+                    .Unsupported => { a.compress_supported = false; break }
+                    .Pending => {
+                        a.panes[i].compress_pending = true
+                        next = std.num.min<u64>(next, a.now + COMPRESS_STEP_NS)
+                    }
+                    .Complete => {
+                        a.panes[i].compress_pending = false
+                        a.panes[i].compress_token = tok
+                    }
+                }
+            }
+        }
+    }
     (next - a.now + 999_999) / 1_000_000
 }
 
@@ -442,17 +523,37 @@ fn App.end_find(mut a: App) needs { ghostty.Lib } {
     a.dirty = true
 }
 
+priv fn run_find_budget(f: ghostty.Find) -> bool needs { ghostty.Lib } {
+    let deadline = std.perf.now_ns() + FIND_BUDGET_NS
+    f.feed()
+    let ticks: u64 = 0
+    while ticks < 64 {
+        match f.tick() {
+            .Complete => { return false }
+            .NeedFeed => { f.feed() }
+            .Running => {}
+        }
+        ticks += 1
+        if std.perf.now_ns() >= deadline { return true }
+    }
+    true
+}
+
 fn App.set_query(mut a: App, q: str) needs { ghostty.Lib } {
     let f = a.finder.take()
     match move f {
         .Some(x) => {
             x.query = q.clone()
-            x.find.query(q)
-            // Jump to the newest match while typing.
+            x.find.start_query(q)
+            x.dirty = true
+            x.rev += 1
+            // Advance with a short budget so small scrollbacks jump right away without stalling huge ones.
             if q.len() > 0 {
-                x.find.refresh()
+                x.searching = run_find_budget(x.find)
                 x.find.step(true)
                 if a.find_pane(x.pane) is .Some(i) { a.panes[i].stale = true }
+            } else {
+                x.searching = false
             }
             a.finder = .Some(x)
         }
@@ -462,34 +563,97 @@ fn App.set_query(mut a: App, q: str) needs { ghostty.Lib } {
 }
 
 fn App.find_step(mut a: App, older: bool) needs { ghostty.Lib } {
-    if a.finder is .Some(f) {
-        f.find.step(older)
-        if a.find_pane(f.pane) is .Some(i) { a.panes[i].stale = true }
+    let f = a.finder.take()
+    match move f {
+        .Some(x) => {
+            x.find.step(older)
+            x.dirty = true
+            x.rev += 1
+            if a.find_pane(x.pane) is .Some(i) { a.panes[i].stale = true }
+            a.finder = .Some(x)
+        }
+        .None => {}
     }
     a.dirty = true
 }
 
-/// Re-runs the search against the current screen. Called after panes are synced.
+/// Re-runs the search against the current screen when the query, pane grid, or scroll changed.
 fn App.sync_find(mut a: App) needs { ghostty.Lib } {
     let f = a.finder.take()
     match move f {
         .Some(x) => {
-            if a.find_pane(x.pane) is .Some(i) && x.query.len() > 0 {
-                x.find.refresh()
-                x.matches = x.find.visible(a.panes[i].term)
-                x.total = x.find.total()
-                x.index = x.find.index()
-            } else { x.matches.clear(); x.total = 0; x.index = .None }
+            if a.find_pane(x.pane) is .Some(i) {
+                let grev = a.panes[i].screen.grid_rev
+                let scroll_off = a.panes[i].term.scrollbar().offset
+                if x.dirty || x.searching || grev != x.last_grid_rev || scroll_off != x.last_scroll_offset {
+                    if x.query.len() > 0 {
+                        x.searching = run_find_budget(x.find)
+                        x.matches = x.find.visible(a.panes[i].term)
+                        x.total = x.find.total()
+                        x.index = x.find.index()
+                    } else {
+                        x.searching = false
+                        x.matches.clear()
+                        x.total = 0
+                        x.index = .None
+                    }
+                    x.last_grid_rev = grev
+                    x.last_scroll_offset = scroll_off
+                    x.dirty = false
+                    x.rev += 1
+                }
+            }
             a.finder = .Some(x)
         }
         .None => {}
     }
 }
 
+priv fn App.refresh_tabs(mut a: App) {
+    a.tabs_stale = false
+    let changed = false
+    for i in 0..a.tabs.len() {
+        let label = if a.find_pane(a.tabs[i].focus) is .Some(at) { pane_label(a, at) } else { "" }
+        let bell = false
+        let progress: ghostty.Progress = .None
+        for id in a.tabs[i].tree.panes() {
+            if a.find_pane(id) is .Some(j) {
+                if a.panes[j].bell { bell = true }
+                if progress == .None { progress = a.panes[j].progress }
+            }
+        }
+        if a.tabs[i].label != label || a.tabs[i].bell != bell || a.tabs[i].progress != progress {
+            a.tabs[i].label = label
+            a.tabs[i].bell = bell
+            a.tabs[i].progress = progress
+            changed = true
+        }
+    }
+    if changed { a.bar_rev += 1 }
+}
+
 /// Brings every visible pane's draw cache up to date.
 fn App.sync(mut a: App) needs { ghostty.Lib } {
-    for p in a.placed.clone() { if a.find_pane(p.pane) is .Some(i) { a.panes[i].sync(a.now); a.panes[i].thumb = a.thumb(i) } }
+    for k in 0..a.placed.len() {
+        let pane_id = a.placed[k].pane
+        if a.find_pane(pane_id) is .Some(i) {
+            let prev_rev = a.panes[i].screen.grid_rev
+            let prev_thumb = a.panes[i].thumb
+            a.panes[i].sync(a.now)
+            a.panes[i].thumb = a.thumb(i)
+            if a.panes[i].thumb != prev_thumb { a.cursor_stale = true }
+            if a.panes[i].screen.grid_rev != prev_rev || a.glyphs_stale {
+                for y in 0..a.panes[i].screen.rows.len() {
+                    for g in a.panes[i].screen.rows[y].glyphs {
+                        ensure_glyph(mut a.m.art, g.cp, a.m.cell_w, a.m.cell_h, a.m.thick)
+                    }
+                }
+            }
+        }
+    }
+    a.glyphs_stale = false
     a.sync_find()
+    if a.tabs_stale || a.chrome_stale { a.refresh_tabs() }
 }
 
 // Actions
@@ -553,7 +717,7 @@ fn App.run(mut a: App, action: Action) -> bool needs { Win, ghostty.Lib, std.sys
         }
         .FontSize { by } => { a.zoom = std.f32.clamp(a.zoom + by.to_f32(), 6.0 - a.conf.font_size, 72.0 - a.conf.font_size); a.refit = true }
         .FontReset => { a.zoom = 0.0; a.refit = true }
-        .Palette => { a.overlay = .Palette { query: "", pick: 0 }; a.dirty = true }
+        .Palette => { a.overlay = .Palette { query: "", pick: 0, matches: commands() }; a.dirty = true; a.cursor_stale = true }
         .OpenConfig => a.open_config(),
         .ReloadConfig => { a.load_config(); a.say(if a.conf.problems.len() == 0 { "config reloaded" } else { a.conf.problems[0].clone() }) }
         .Fullscreen => a.want_fullscreen = true,
@@ -607,6 +771,12 @@ fn App.paste_now(mut a: App, text: str) needs { Win, ghostty.Lib } {
 fn App.load_config(mut a: App) needs { ghostty.Lib, std.sys.Fs } {
     let text = std.sys.Fs.read_text(a.conf_path) ?? ""
     a.conf = parse_config(text)
+    a.conf_rev += 1
+    a.bar_rev += 1
+    a.tabs_stale = true
+    a.cursor_stale = true
+    a.glyphs_stale = true
+    a.shell_cache = .None
     for p in a.panes {
         p.term.set_colors(a.conf.colors)
         p.term.set_cursor(a.conf.cursor, a.conf.cursor_blink)

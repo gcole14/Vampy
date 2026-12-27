@@ -26,11 +26,30 @@ priv fn Pen.text(p: Pen, mut v: ui.View<u8>, s: str, x: f32, y: f32, w: f32, h: 
 
 /// A line of the window's own text, vertically centred in `h`. Returns its width.
 priv fn Pen.label(p: Pen, mut v: ui.View<u8>, s: str, x: i32, y: i32, h: i32, bold: bool, c: ui.Color) -> i32 {
-    let w = scalars(s).len().to_f32() * p.adv / p.k
+    let w = scalar_count(s).to_f32() * p.adv / p.k
     let face = if bold { p.faces[1] } else { p.faces[0] }
     let tall = LABEL * 2.0 / p.k
     p.text(mut v, s, x.to_f32(), y.to_f32() + (h.to_f32() - tall) / 2.0, w + 4.0 / p.k, tall, LABEL, face, c)
     std.f32.ceil(w).to_i32()
+}
+
+@overflow(wrap)
+priv fn mix_stamp(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+
+priv fn area_stamp(h: u64, a: Area) -> u64 {
+    let s = mix_stamp(h, a.x.to_u64())
+    s = mix_stamp(s, a.y.to_u64())
+    s = mix_stamp(s, a.w.to_u64())
+    mix_stamp(s, a.h.to_u64())
+}
+
+priv fn hover_stamp(h: Hover) -> u64 {
+    match h {
+        .None => 0,
+        .Tab { i } => mix_stamp(1, i),
+        .TabClose { i } => mix_stamp(2, i),
+        .Plus => 3,
+    }
 }
 
 /// The window's own colours, derived from the terminal's so that any palette fits.
@@ -66,17 +85,99 @@ fn paint(a: App, mut v: ui.View<u8>) {
     let p = Pen { k: 1.0 / a.m.scale, faces: a.m.faces, adv: a.m.label_adv }
     v.stack("window", ui.Box { style: v.style(ui.Style { bg: .Some(ink(c.ground)), clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
         for i in 0..a.placed.len() {
-            if a.find_pane(a.placed[i].pane) is .Some(at) { draw_pane(a, p, c, at, mut v) }
+            if a.find_pane(a.placed[i].pane) is .Some(at) {
+                let pane = a.panes[at]
+                let id_u64 = pane.id.to_u64()
+                let front = pane.id == a.focus_id()
+                let fade: u32 = if front || a.placed.len() < 2 { 0 } else { 80 }
+                let typing = front && a.focused && a.overlay is .None && a.finder is .None
+                let cursor = pane.screen.cursor
+                let under: Option<(u64, u16)> = if typing && a.blink_on && cursor is .Some(k) && k.shape == .Block { .Some((k.row.to_u64(), k.col)) } else { .None }
+
+                let base = mix_stamp(14695981039346656037, a.m.rev)
+                base = mix_stamp(base, a.conf_rev)
+                base = area_stamp(base, pane.area)
+                base = area_stamp(base, pane.grid)
+                base = mix_stamp(base, fade.to_u64())
+                base = mix_stamp(base, pane.screen.grid_rev)
+
+                let bg_stamp = base
+                if a.finder is .Some(f) && f.pane == pane.id {
+                    bg_stamp = mix_stamp(bg_stamp, mix_stamp(1, f.rev))
+                } else {
+                    bg_stamp = mix_stamp(bg_stamp, 0)
+                }
+                if a.link is .Some(l) && l.0 == pane.id {
+                    bg_stamp = mix_stamp(mix_stamp(mix_stamp(bg_stamp, 1), l.1), l.2)
+                } else {
+                    bg_stamp = mix_stamp(bg_stamp, 0)
+                }
+                if v.begin_memo_prefixed("pbg", id_u64, bg_stamp) is .Some(mg) {
+                    v.stack_at("pbg", id_u64, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        draw_pane_bg(a, p, c, at, fade, mut v)
+                    }
+                    v.end_memo(move mg)
+                }
+
+                if cursor is .Some(k) {
+                    v.stack_at("pcur", id_u64, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        draw_cursor(a, p, c, k, pane.grid.x.to_f32(), pane.grid.y.to_f32(), typing, front, pane.screen.cursor_color, mut v)
+                    }
+                }
+
+                let scroll_held = a.drag is .Scroll { pane: dp } && dp == pane.id
+                let fg_stamp = mix_stamp(base, if scroll_held { 1 } else { 0 })
+                if pane.thumb is .Some(t) {
+                    fg_stamp = mix_stamp(mix_stamp(mix_stamp(fg_stamp, 1), t.0.to_u64()), t.1.to_u64())
+                } else {
+                    fg_stamp = mix_stamp(fg_stamp, 0)
+                }
+                if under is .Some(u) {
+                    fg_stamp = mix_stamp(mix_stamp(mix_stamp(fg_stamp, 1), u.0), u.1.to_u64())
+                } else {
+                    fg_stamp = mix_stamp(fg_stamp, 0)
+                }
+                if v.begin_memo_prefixed("pfg", id_u64, fg_stamp) is .Some(mg) {
+                    v.stack_at("pfg", id_u64, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        draw_pane_fg(a, p, c, at, fade, under, mut v)
+                    }
+                    v.end_memo(move mg)
+                }
+
+                if a.preedit.len() > 0 && front && cursor is .Some(k) {
+                    let m = a.m
+                    let x = pane.grid.x.to_f32() + k.col.to_f32() * m.cell_w.to_f32()
+                    let y = pane.grid.y.to_f32() + k.row.to_f32() * m.cell_h.to_f32()
+                    let w = scalar_count(a.preedit).to_f32() * m.cell_w.to_f32() * 2.0
+                    v.stack_at("pime", id_u64, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        p.rect(mut v, x, y + m.cell_h.to_f32() - m.thick.to_f32(), w, m.thick.to_f32(), ink(c.accent))
+                        p.text(mut v, a.preedit, x, y + m.text_y, w + m.cell_w.to_f32(), m.text_h, m.size, m.faces[0], ink(c.text))
+                    }
+                }
+            }
         }
-        for d in a.dividers { p.area(mut v, d.area, ink(c.rule)) }
-        draw_bar(a, p, c, mut v)
+        let bar_stamp = mix_stamp(14695981039346656037, a.m.rev)
+        bar_stamp = mix_stamp(bar_stamp, a.conf_rev)
+        bar_stamp = mix_stamp(bar_stamp, a.w.to_u64())
+        bar_stamp = mix_stamp(bar_stamp, a.h.to_u64())
+        bar_stamp = mix_stamp(bar_stamp, a.active)
+        bar_stamp = mix_stamp(bar_stamp, if a.focused { 1 } else { 0 })
+        bar_stamp = mix_stamp(bar_stamp, hover_stamp(a.hover))
+        bar_stamp = mix_stamp(bar_stamp, a.bar_rev)
+        if v.begin_memo("bar", bar_stamp) is .Some(mg) {
+            v.stack("bar", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for d in a.dividers { p.area(mut v, d.area, ink(c.rule)) }
+                draw_bar(a, p, c, mut v)
+            }
+            v.end_memo(move mg)
+        }
         let open = !(a.overlay is .None) || a.finder is .Some(_) || a.toast is .Some(_)
         if open {
             v.stack("panels", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 if a.finder is .Some(f) { draw_find(a, p, c, f, mut v) }
                 if a.toast is .Some(t) { draw_toast(a, p, c, t.text, mut v) }
                 match a.overlay {
-                    .Palette { query, pick } => draw_palette(a, p, c, query, pick, mut v),
+                    .Palette { query, pick, matches } => draw_palette(a, p, c, query, pick, matches, mut v),
                     .Confirm { text } => draw_confirm(a, p, c, text, mut v),
                     .None => {}
                 }
@@ -87,23 +188,16 @@ fn paint(a: App, mut v: ui.View<u8>) {
 
 // Terminal grid
 
-priv fn draw_pane(a: App, p: Pen, c: Chrome, at: u64, mut v: ui.View<u8>) {
+priv fn draw_pane_bg(a: App, p: Pen, c: Chrome, at: u64, fade: u32, mut v: ui.View<u8>) {
     let m = a.m
     let s = a.panes[at].screen
     let area = a.panes[at].area
-    let front = a.panes[at].id == a.focus_id()
     let bg = s.background
     if bg != c.ground { p.area(mut v, area, ink(bg)) }
-    // Splits without focus fade slightly towards the background.
-    let fade: u32 = if front || a.placed.len() < 2 { 0 } else { 80 }
     let gx = a.panes[at].grid.x.to_f32()
     let gy = a.panes[at].grid.y.to_f32()
     let cw = m.cell_w.to_f32()
     let ch = m.cell_h.to_f32()
-    let typing = front && a.focused && a.overlay is .None && a.finder is .None
-    let cursor = s.cursor
-    // The cell whose text a solid block cursor inverts.
-    let under: Option<(u64, u16)> = if typing && a.blink_on && cursor is .Some(k) && k.shape == .Block { .Some((k.row.to_u64(), k.col)) } else { .None }
 
     for y in 0..s.rows.len() {
         let top = gy + y.to_f32() * ch
@@ -132,7 +226,16 @@ priv fn draw_pane(a: App, p: Pen, c: Chrome, at: u64, mut v: ui.View<u8>) {
             p.rect(mut v, gx + from.to_f32() * cw, gy + y.to_f32() * ch + rule_y(m), (to - from).to_f32() * cw, m.thick.to_f32(), ink(c.accent))
         }
     }
-    if cursor is .Some(k) { draw_cursor(a, p, c, k, gx, gy, typing, front, s.cursor_color, mut v) }
+}
+
+priv fn draw_pane_fg(a: App, p: Pen, c: Chrome, at: u64, fade: u32, under: Option<(u64, u16)>, mut v: ui.View<u8>) {
+    let m = a.m
+    let s = a.panes[at].screen
+    let bg = s.background
+    let gx = a.panes[at].grid.x.to_f32()
+    let gy = a.panes[at].grid.y.to_f32()
+    let cw = m.cell_w.to_f32()
+    let ch = m.cell_h.to_f32()
 
     for y in 0..s.rows.len() {
         let top = gy + y.to_f32() * ch
@@ -174,13 +277,6 @@ priv fn draw_pane(a: App, p: Pen, c: Chrome, at: u64, mut v: ui.View<u8>) {
         }
     }
     draw_thumb(a, p, c, at, mut v)
-    if a.preedit.len() > 0 && front && cursor is .Some(k) {
-        let x = gx + k.col.to_f32() * cw
-        let y = gy + k.row.to_f32() * ch
-        let w = scalars(a.preedit).len().to_f32() * cw * 2.0
-        p.rect(mut v, x, y + ch - m.thick.to_f32(), w, m.thick.to_f32(), ink(c.accent))
-        p.text(mut v, a.preedit, x, y + m.text_y, w + cw, m.text_h, m.size, m.faces[0], ink(c.text))
-    }
 }
 
 /// Underline position from the cell top.
@@ -207,21 +303,13 @@ priv fn draw_rule(p: Pen, m: Metrics, r: ghostty.Rule, x: f32, top: f32, c: ui.C
             while at < w { p.rect(mut v, x + at, y, std.f32.min(on, w - at), t, c); at += step }
         }
         .Curly => {
-            // One sine period per cell, so the wave joins from cell to cell.
+            // One precomputed sine period per cell, tiled so the wave joins from cell to cell.
             let period = m.cell_w.to_f32()
             let high = std.f32.max(t, 1.5 * m.scale)
             let mid = std.f32.min(y, top + m.cell_h.to_f32() - t - high)
-            let from: f32 = 0.0
-            let level: f32 = 0.0
-            let at: f32 = 0.0
-            while at <= w {
-                let up = if at < w { std.f32.round(std.f32.sin((at + 0.5) / period * 6.2831853) * high) } else { level }
-                if up != level || at >= w {
-                    if at > from { p.rect(mut v, x + from, mid - level, at - from, t, c) }
-                    from = at
-                    level = up
-                }
-                at += 1.0
+            for cell in 0..r.cols.to_u64() {
+                let cx = x + cell.to_f32() * period
+                for b in m.curly { p.rect(mut v, cx + b.x, mid + b.y, b.w, b.h, c) }
             }
         }
     }
@@ -282,17 +370,8 @@ priv fn draw_bar(a: App, p: Pen, c: Chrome, mut v: ui.View<u8>) {
         let t = a.tab_areas[i]
         let on = i == a.active
         let over = a.hover == Hover.Tab { i } || a.hover == Hover.TabClose { i }
-        let .Some(at) = a.find_pane(a.tabs[i].focus) else { continue }
         let x = t.x + a.px(10.0)
-        let bell = false
-        let progress: ghostty.Progress = .None
-        for id in a.tabs[i].tree.panes() {
-            if a.find_pane(id) is .Some(j) {
-                if a.panes[j].bell { bell = true }
-                if progress == .None { progress = a.panes[j].progress }
-            }
-        }
-        if bell {
+        if a.tabs[i].bell {
             let d = a.px(6.0)
             p.area(mut v, Area { x, y: (bar - d) / 2, w: d, h: d }, ink(c.accent))
             x += a.px(13.0)
@@ -300,7 +379,7 @@ priv fn draw_bar(a: App, p: Pen, c: Chrome, mut v: ui.View<u8>) {
         let close = a.close_box(i)
         let room = ((close.x - x).to_f32() * p.k / p.adv).to_u64()
         let tone = if on && a.focused { c.text } else if on || over { c.dim } else { c.faint }
-        let _ = p.label(mut v, clip_text(pane_label(a, at), room, false), x, 0, bar, false, ink(tone))
+        let _ = p.label(mut v, clip_text(a.tabs[i].label, room, false), x, 0, bar, false, ink(tone))
         if over || on && t.w > a.px(90.0) {
             let hot = a.hover == Hover.TabClose { i }
             let _ = p.label(mut v, "×", close.x + a.px(10.0), 0, bar, false, ink(if hot { c.accent } else { c.faint }))
@@ -308,7 +387,7 @@ priv fn draw_bar(a: App, p: Pen, c: Chrome, mut v: ui.View<u8>) {
         if a.tabs[i].zoom {
             let _ = p.label(mut v, "▣", close.x - a.px(8.0), 0, bar, false, ink(c.accent))
         }
-        draw_underline(a, p, c, Area { x: t.x, y: bar, w: t.w - a.px(2.0), h: 0 }, on, progress, mut v)
+        draw_underline(a, p, c, Area { x: t.x, y: bar, w: t.w - a.px(2.0), h: 0 }, on, a.tabs[i].progress, mut v)
     }
     let _ = p.label(mut v, "+", a.plus.x + a.px(12.0), 0, bar, false, ink(if a.hover == Hover.Plus { c.text } else { c.faint }))
 }
@@ -353,7 +432,7 @@ priv fn draw_underline(a: App, p: Pen, c: Chrome, r: Area, on: bool, progress: g
 
 /// A label in the site's stamp style: dark letters on red.
 priv fn stamp(a: App, p: Pen, c: Chrome, s: str, x: i32, y: i32, h: i32, mut v: ui.View<u8>) -> i32 {
-    let w = (scalars(s).len().to_f32() * p.adv / p.k).to_i32() + a.px(14.0)
+    let w = (scalar_count(s).to_f32() * p.adv / p.k).to_i32() + a.px(14.0)
     p.area(mut v, Area { x, y, w, h }, ink(c.accent))
     let _ = p.label(mut v, s, x + a.px(7.0), y, h, true, ink(c.ground))
     w
@@ -375,7 +454,7 @@ priv fn draw_find(a: App, p: Pen, c: Chrome, f: Finder, mut v: ui.View<u8>) {
     frame(a, p, c, box, mut v)
     let x = box.x + stamp(a, p, c, "FIND", box.x, box.y, h, mut v) + a.px(10.0)
     let count = if f.query.len() == 0 { "" } else if f.index is .Some(i) { "${i + 1}/${f.total}" } else { "${f.total}" }
-    let cw = (scalars(count).len().to_f32() * p.adv / p.k).to_i32()
+    let cw = (scalar_count(count).to_f32() * p.adv / p.k).to_i32()
     let end = box.x + box.w - cw - a.px(12.0)
     let _ = p.label(mut v, count, end, box.y, h, false, ink(if f.query.len() > 0 && f.total == 0 { c.accent } else { c.dim }))
     let room = ((end - x - a.px(14.0)).to_f32() * p.k / p.adv).to_u64()
@@ -388,15 +467,14 @@ priv fn draw_toast(a: App, p: Pen, c: Chrome, text: str, mut v: ui.View<u8>) {
     let mark = a.px(4.0)
     let room = (((a.w - a.px(60.0)).to_f32()) * p.k / p.adv).to_u64()
     let s = clip_text(text, room, false)
-    let w = (scalars(s).len().to_f32() * p.adv / p.k).to_i32() + a.px(24.0) + mark
+    let w = (scalar_count(s).to_f32() * p.adv / p.k).to_i32() + a.px(24.0) + mark
     let box = Area { x: a.px(14.0), y: a.h - h - a.px(14.0), w, h }
     frame(a, p, c, box, mut v)
     p.area(mut v, Area { w: mark, ..box }, ink(c.accent))
     let _ = p.label(mut v, s, box.x + mark + a.px(12.0), box.y, h, false, ink(c.text))
 }
 
-priv fn draw_palette(a: App, p: Pen, c: Chrome, query: str, pick: u64, mut v: ui.View<u8>) {
-    let list = palette_matches(query)
+priv fn draw_palette(a: App, p: Pen, c: Chrome, query: str, pick: u64, list: Vec<Command>, mut v: ui.View<u8>) {
     let row = a.px(30.0)
     let head = a.px(42.0)
     let bar = a.px(BAR)
@@ -425,7 +503,7 @@ priv fn draw_palette(a: App, p: Pen, c: Chrome, query: str, pick: u64, mut v: ui
         if on { p.area(mut v, Area { x: box.x, y, w, h: row }, ink(c.accent)) }
         let _ = p.label(mut v, list[n].label, box.x + a.px(14.0), y, row, on, ink(if on { c.ground } else { c.text }))
         let keys = shortcut_for(a.conf.binds, list[n].action)
-        let kw = (scalars(keys).len().to_f32() * p.adv / p.k).to_i32()
+        let kw = (scalar_count(keys).to_f32() * p.adv / p.k).to_i32()
         let _ = p.label(mut v, keys, box.x + w - kw - a.px(14.0), y, row, false, ink(if on { c.ground } else { c.faint }))
     }
 }

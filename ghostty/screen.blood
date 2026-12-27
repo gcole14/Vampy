@@ -55,27 +55,34 @@ pub struct Screen {
     pub cursor: Option<Cursor> = .None
     /// Counts rebuilt rows, for tests and the frame-time overlay.
     pub rebuilt: u64 = 0
+    /// Incremented when row contents or default colours change (not on cursor-only moves).
+    pub grid_rev: u64 = 0
+    priv row_cells: Vec<u64> = []
+    priv style_cache: Vec<StyleEntry> = []
+    priv style_gen: u32 = 0
 }
 
-// GhosttyRenderStateData / RowData / RowCellsData / CellData
+pub fn Screen.new() -> Screen { Screen {} }
+
+// GhosttyRenderStateData / RowData / RowCellsData
 priv const RS_COLS: i32 = 1
 priv const RS_ROWS: i32 = 2
 priv const RS_DIRTY: i32 = 3
 priv const RS_ROW_ITERATOR: i32 = 4
 priv const RS_CURSOR: i32 = 18
 priv const RS_COLORS: i32 = 19
-priv const ROW_DIRTY: i32 = 1
 priv const ROW_CELLS: i32 = 3
 priv const ROW_SELECTION: i32 = 4
-priv const CELLS_RAW: i32 = 1
+priv const ROW_CELLS_RAW: i32 = 5
 priv const CELLS_STYLE: i32 = 2
-priv const CELLS_GRAPHEMES_LEN: i32 = 3
-priv const CELLS_BG: i32 = 5
-priv const CELLS_FG: i32 = 6
 priv const CELLS_UTF8: i32 = 9
-priv const CELL_CODEPOINT: i32 = 1
-priv const CELL_WIDE: i32 = 3
-priv const CELL_STYLE_ID: i32 = 6
+
+// GhosttyCell content tags
+priv const TAG_CODEPOINT: u64 = 0
+priv const TAG_GRAPHEME: u64 = 1
+priv const TAG_BG_PALETTE: u64 = 2
+priv const TAG_BG_RGB: u64 = 3
+priv const STYLE_CACHE_LEN: u64 = 64
 
 // GhosttyStyle flags
 priv const ST_BOLD: u16 = 1
@@ -100,12 +107,29 @@ pub fn is_drawn(cp: u32) -> bool {
     (cp >= 0x2500 && cp <= 0x259F) || (cp >= 0xE0B0 && cp <= 0xE0B3)
 }
 
-/// Resolved look of a cell, cached per style id while walking a row.
+/// Resolved look of a cell, cached per page-local style id while walking a single row.
 @derive(Copy)
-priv struct Look { flags: u16 = 0, underline: CStyleColor = CStyleColor { tag: 0, r: 0, g: 0, b: 0 } }
+priv struct StyleEntry {
+    gen: u32 = 0
+    id: u16 = 0
+    flags: u16 = 0
+    fg: Rgb = Rgb { r: 0, g: 0, b: 0 }
+    bg: Rgb = Rgb { r: 0, g: 0, b: 0 }
+    underline: Rgb = Rgb { r: 0, g: 0, b: 0 }
+    style: u8 = 0
+    rule: u8 = 0
+}
 
-priv fn rule_kind(flags: u16) -> Option<RuleKind> {
-    match (flags >> 8) & 7 {
+priv fn resolve_color(c: CStyleColor, colors: CColors, fallback: Rgb) -> Rgb {
+    match c.tag {
+        1 => colors.palette[c.r.to_u64()],
+        2 => Rgb { r: c.r, g: c.g, b: c.b },
+        _ => fallback,
+    }
+}
+
+priv fn rule_from_code(code: u8) -> Option<RuleKind> {
+    match code {
         1 => .Some(.Single),
         2 => .Some(.Double),
         3 => .Some(.Curly),
@@ -165,6 +189,8 @@ pub fn Terminal.sync(term: Terminal, mut screen: Screen) -> bool needs { Lib } {
     screen.rows.truncate(rows.to_u64())
 
     let zero = Rgb { r: 0, g: 0, b: 0 }
+    let prev_bg = screen.background
+    let prev_fg = screen.foreground
     let colors = CColors { size: std.mem.size_of<CColors>(), background: zero, foreground: zero, cursor: zero, cursor_has_value: false, palette: [zero; 256] }
     if Lib.state_colors(term.state, RS_COLORS, mut colors) == 0 {
         screen.background = colors.background
@@ -173,144 +199,204 @@ pub fn Terminal.sync(term: Terminal, mut screen: Screen) -> bool needs { Lib } {
     }
 
     let it = term.rows_it.raw
-    if Lib.state_u64(term.state, RS_ROW_ITERATOR, mut it) != 0 { return true }
-    let y: u64 = 0
-    while y < screen.rows.len() && Lib.rows_next(term.rows_it) {
-        let row_dirty: u8 = 0
-        let _ = Lib.row_u8(term.rows_it, ROW_DIRTY, mut row_dirty)
-        if full || row_dirty != 0 {
-            term.build_row(mut screen.rows[y], colors)
-            screen.rebuilt += 1
-        }
-        y += 1
+    if Lib.state_u64(term.state, RS_ROW_ITERATOR, mut it) != 0 {
+        if full || screen.background != prev_bg || screen.foreground != prev_fg { screen.grid_rev += 1 }
+        return true
     }
+    let any_rebuilt = false
+    if full {
+        let y: u64 = 0
+        while y < screen.rows.len() && Lib.rows_next(term.rows_it) {
+            term.build_row(mut screen, y, colors)
+            screen.rebuilt += 1
+            any_rebuilt = true
+            y += 1
+        }
+    } else {
+        let ry: u16 = 0
+        while Lib.rows_next_dirty(term.rows_it, mut ry) {
+            let y = ry.to_u64()
+            if y < screen.rows.len() {
+                term.build_row(mut screen, y, colors)
+                screen.rebuilt += 1
+                any_rebuilt = true
+            }
+        }
+    }
+    if full || any_rebuilt || screen.background != prev_bg || screen.foreground != prev_fg { screen.grid_rev += 1 }
     let _ = Lib.state_clean(term.state)
     true
 }
 
-fn Terminal.build_row(term: Terminal, mut row: Row, colors: CColors) needs { Lib } {
-    row.text.clear()
-    row.runs.clear()
-    row.fills.clear()
-    row.glyphs.clear()
-    row.rules.clear()
+fn Terminal.build_row(term: Terminal, mut screen: Screen, y: u64, colors: CColors) needs { Lib } {
+    screen.rows[y].text.clear()
+    screen.rows[y].runs.clear()
+    screen.rows[y].fills.clear()
+    screen.rows[y].glyphs.clear()
+    screen.rows[y].rules.clear()
     let sel = CRowSelection {}
-    row.selected = if Lib.row_selection(term.rows_it, ROW_SELECTION, mut sel) == 0 {
+    screen.rows[y].selected = if Lib.row_selection(term.rows_it, ROW_SELECTION, mut sel) == 0 {
         .Some((sel.start_x, sel.end_x + 1))
     } else { .None }
 
-    let cells = term.cells_it.raw
-    if Lib.row_u64(term.rows_it, ROW_CELLS, mut cells) != 0 { return }
+    let view = CCellsView {}
+    if Lib.row_cells_raw(term.rows_it, ROW_CELLS_RAW, mut view) != 0 || view.ptr == 0 || view.len == 0 { return }
+    let n = std.num.min<u64>(view.len, term.cols.to_u64())
+    if screen.row_cells.len() < n {
+        screen.row_cells.reserve(n - screen.row_cells.len())
+        while screen.row_cells.len() < n { screen.row_cells.push(0) }
+    }
+    {
+        let into: [u64] = screen.row_cells.slice_mut(0, n)
+        Lib.copy_u64s(mut into, addr_of_raw(view.ptr), n * 8)
+    }
+
+    // `style_id` is page-local in libghostty-vt, so invalidate the cache on every row.
+    if screen.style_cache.len() < STYLE_CACHE_LEN {
+        screen.style_cache.clear()
+        for _ in 0..STYLE_CACHE_LEN { screen.style_cache.push(StyleEntry {}) }
+        screen.style_gen = 1
+    } else if screen.style_gen == std.u32.MAX {
+        for k in 0..STYLE_CACHE_LEN { screen.style_cache[k] = StyleEntry {} }
+        screen.style_gen = 1
+    } else {
+        screen.style_gen += 1
+    }
+    let cur_gen = screen.style_gen
 
     let bg = colors.background
-    let look = Look {}
-    let look_id: u16 = 0
-    let col: u16 = 0
+    let cells_ready = false
     // Whether the last run may be extended by the next narrow ASCII cell.
     let open = false
     // Blank cells since the last glyph; they join a run only if more text follows.
     let blanks: u16 = 0
-    while col < term.cols && Lib.cells_next(term.cells_it) {
-        let raw: u64 = 0
-        let _ = Lib.cells_u64(term.cells_it, CELLS_RAW, mut raw)
-        let wide: i32 = 0
-        let _ = Lib.cell_i32(raw, CELL_WIDE, mut wide)
+    for x_u64 in 0..n {
+        let raw = screen.row_cells[x_u64]
+        if raw == 0 {
+            blanks += 1
+            continue
+        }
+        let wide = (raw >> 42) & 3
         // The second half of a wide character was counted with the first.
         if wide == 2 { continue }
         if wide == 3 {
             // The gap left where a wide character did not fit and wrapped.
-            col += 1
             blanks += 1
             continue
         }
-        let id: u16 = 0
-        let _ = Lib.cell_u16(raw, CELL_STYLE_ID, mut id)
-        if id != look_id {
-            look = Look {}
-            look_id = id
-            if id != 0 {
-                let none = CStyleColor { tag: 0, r: 0, g: 0, b: 0 }
-                let st = CStyle { fg: none, bg: none, underline: none, flags: 0, reserved: 0 }
-                if Lib.cells_style(term.cells_it, CELLS_STYLE, mut st) == 0 {
-                    look = Look { flags: st.flags, underline: st.underline }
-                }
-            }
-        }
-        let cp: u32 = 0
-        let _ = Lib.cell_u32(raw, CELL_CODEPOINT, mut cp)
+        let col = x_u64.to_u16()
+        let tag = raw & 3
+        let content = (raw >> 2) & 0xFFFFFF
+        let id = ((raw >> 26) & 0xFFFF).to_u16()
         let span: u16 = if wide == 1 { 2 } else { 1 }
 
-        // An unstyled blank cell with no codepoint may still carry an erase background.
         let fg_c = colors.foreground
         let bg_c = bg
-        if id != 0 { let _ = Lib.cells_rgb(term.cells_it, CELLS_FG, mut fg_c) }
-        if id != 0 || cp == 0 { let _ = Lib.cells_rgb(term.cells_it, CELLS_BG, mut bg_c) }
-        if (look.flags & ST_INVERSE) != 0 {
-            let swap = fg_c
-            fg_c = bg_c
-            bg_c = swap
+        let flags: u16 = 0
+        let style: u8 = 0
+        let rule: u8 = 0
+        let u_ink = fg_c
+        if id != 0 {
+            let slot = id.to_u64() & 63
+            if screen.style_cache[slot].gen != cur_gen || screen.style_cache[slot].id != id {
+                if !cells_ready {
+                    let cells = term.cells_it.raw
+                    if Lib.row_u64(term.rows_it, ROW_CELLS, mut cells) == 0 { cells_ready = true }
+                }
+                let entry = StyleEntry { gen: cur_gen, id, fg: colors.foreground, bg }
+                if cells_ready && Lib.cells_select(term.cells_it, col) == 0 {
+                    let none = CStyleColor { tag: 0, r: 0, g: 0, b: 0 }
+                    let st = CStyle { fg: none, bg: none, underline: none, flags: 0, reserved: 0 }
+                    if Lib.cells_style(term.cells_it, CELLS_STYLE, mut st) == 0 {
+                        let e_fg = resolve_color(st.fg, colors, colors.foreground)
+                        let e_bg = resolve_color(st.bg, colors, bg)
+                        if (st.flags & ST_INVERSE) != 0 {
+                            let swap = e_fg
+                            e_fg = e_bg
+                            e_bg = swap
+                        }
+                        if (st.flags & ST_FAINT) != 0 { e_fg = mix(e_fg, e_bg, 112) }
+                        entry.fg = e_fg
+                        entry.bg = e_bg
+                        entry.flags = st.flags
+                        entry.style = (if (st.flags & ST_BOLD) != 0 { BOLD } else { 0 }) | (if (st.flags & ST_ITALIC) != 0 { ITALIC } else { 0 })
+                        entry.rule = ((st.flags >> 8) & 7).to_u8()
+                        entry.underline = resolve_color(st.underline, colors, e_fg)
+                    }
+                }
+                screen.style_cache[slot] = entry
+            }
+            let e = screen.style_cache[slot]
+            fg_c = e.fg
+            bg_c = e.bg
+            flags = e.flags
+            style = e.style
+            rule = e.rule
+            u_ink = e.underline
         }
-        if (look.flags & ST_FAINT) != 0 { fg_c = mix(fg_c, bg_c, 112) }
+        if tag == TAG_BG_PALETTE {
+            bg_c = colors.palette[content & 0xFF]
+        } else if tag == TAG_BG_RGB {
+            bg_c = Rgb { r: (content & 0xFF).to_u8(), g: ((content >> 8) & 0xFF).to_u8(), b: ((content >> 16) & 0xFF).to_u8() }
+        }
+        let cp: u32 = if tag <= TAG_GRAPHEME { (content & 0x1FFFFF).to_u32() } else { 0 }
 
         if bg_c != bg {
-            let n = row.fills.len()
-            if n > 0 && row.fills[n - 1].color == bg_c && row.fills[n - 1].col + row.fills[n - 1].cols == col {
-                row.fills[n - 1].cols += span
+            let fn_len = screen.rows[y].fills.len()
+            if fn_len > 0 && screen.rows[y].fills[fn_len - 1].color == bg_c && screen.rows[y].fills[fn_len - 1].col + screen.rows[y].fills[fn_len - 1].cols == col {
+                screen.rows[y].fills[fn_len - 1].cols += span
             } else {
-                row.fills.push(Fill { col, cols: span, color: bg_c })
+                screen.rows[y].fills.push(Fill { col, cols: span, color: bg_c })
             }
         }
 
-        if look.flags != 0 {
-            if rule_kind(look.flags) is .Some(kind) {
-                let ink = match look.underline.tag {
-                    1 => colors.palette[look.underline.r.to_u64()],
-                    2 => Rgb { r: look.underline.r, g: look.underline.g, b: look.underline.b },
-                    _ => fg_c,
-                }
-                push_rule(mut row.rules, col, span, kind, ink)
+        if flags != 0 {
+            if rule_from_code(rule) is .Some(kind) {
+                push_rule(mut screen.rows[y].rules, col, span, kind, u_ink)
             }
-            if (look.flags & ST_STRIKE) != 0 { push_rule(mut row.rules, col, span, .Strike, fg_c) }
-            if (look.flags & ST_OVERLINE) != 0 { push_rule(mut row.rules, col, span, .Overline, fg_c) }
+            if (flags & ST_STRIKE) != 0 { push_rule(mut screen.rows[y].rules, col, span, .Strike, fg_c) }
+            if (flags & ST_OVERLINE) != 0 { push_rule(mut screen.rows[y].rules, col, span, .Overline, fg_c) }
         }
 
-        if cp <= 32 || (look.flags & ST_INVISIBLE) != 0 {
+        if cp <= 32 || (flags & ST_INVISIBLE) != 0 {
             blanks += span
-            col += span
             continue
         }
         if is_drawn(cp) {
-            row.glyphs.push(Glyph { col, cp, color: fg_c })
+            screen.rows[y].glyphs.push(Glyph { col, cp, color: fg_c })
             open = false
             blanks = 0
-            col += span
             continue
         }
 
-        let style: u8 = (if (look.flags & ST_BOLD) != 0 { BOLD } else { 0 }) | (if (look.flags & ST_ITALIC) != 0 { ITALIC } else { 0 })
-        let marks: u32 = 0
-        let _ = Lib.cells_u32(term.cells_it, CELLS_GRAPHEMES_LEN, mut marks)
-        let simple = cp < 0x7F && marks <= 1
-        let n = row.runs.len()
+        let simple = cp < 0x7F && tag == TAG_CODEPOINT
+        let rn = screen.rows[y].runs.len()
         // Join plain ASCII into one run, bridging short gaps with real spaces. Everything else
         // gets its own run so that a fallback font's advance can never push later cells off grid.
-        if simple && open && blanks <= 4 && row.runs[n - 1].color == fg_c && row.runs[n - 1].style == style {
-            for _ in 0..blanks { row.text.push_byte(' ') }
-            row.text.push_byte(cp.to_u8())
-            row.runs[n - 1].cols += blanks + 1
-            row.runs[n - 1].to = row.text.len().to_u32()
+        if simple && open && blanks <= 4 && screen.rows[y].runs[rn - 1].color == fg_c && screen.rows[y].runs[rn - 1].style == style {
+            for _ in 0..blanks { screen.rows[y].text.push_byte(' ') }
+            screen.rows[y].text.push_byte((cp & 127).to_u8())
+            screen.rows[y].runs[rn - 1].cols += blanks + 1
+            screen.rows[y].runs[rn - 1].to = screen.rows[y].text.len().to_u32()
         } else {
-            let from = row.text.len().to_u32()
-            let text = CBuffer { ptr: term.cluster.raw, cap: CLUSTER_BYTES }
-            if marks > 1 && Lib.cells_utf8(term.cells_it, CELLS_UTF8, mut text) == 0 && text.len <= CLUSTER_BYTES {
-                row.text.push(read_string(CString { ptr: text.ptr, len: text.len }, CLUSTER_BYTES))
+            let from = screen.rows[y].text.len().to_u32()
+            if tag == TAG_GRAPHEME {
+                if !cells_ready {
+                    let cells = term.cells_it.raw
+                    if Lib.row_u64(term.rows_it, ROW_CELLS, mut cells) == 0 { cells_ready = true }
+                }
+                let text = CBuffer { ptr: term.cluster.raw, cap: CLUSTER_BYTES }
+                if cells_ready && Lib.cells_select(term.cells_it, col) == 0 && Lib.cells_utf8(term.cells_it, CELLS_UTF8, mut text) == 0 && text.len > 0 && text.len <= CLUSTER_BYTES {
+                    screen.rows[y].text.push(read_string(CString { ptr: text.ptr, len: text.len }, CLUSTER_BYTES))
+                } else {
+                    screen.rows[y].text.push_scalar(cp)
+                }
             } else {
-                row.text.push_scalar(cp)
+                screen.rows[y].text.push_scalar(cp)
             }
-            row.runs.push(Run { col, cols: span, from, to: row.text.len().to_u32(), color: fg_c, style })
+            screen.rows[y].runs.push(Run { col, cols: span, from, to: screen.rows[y].text.len().to_u32(), color: fg_c, style })
             open = simple
         }
         blanks = 0
-        col += span
     }
 }

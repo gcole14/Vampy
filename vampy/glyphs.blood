@@ -31,6 +31,21 @@ fn glyph_slot(cp: u32) -> u64 {
     (if cp >= 0xE0B0 { cp - 0xE0B0 + 160 } else { cp - 0x2500 }).to_u64()
 }
 
+/// Allocates empty glyph slots to be filled lazily on first use.
+fn empty_glyphs() -> Vec<Vec<Block>> {
+    let all: Vec<Vec<Block>> = []
+    for _ in 0..164 { all.push([]) }
+    all
+}
+
+/// Builds a drawn character's geometry on first use.
+fn ensure_glyph(mut art: Vec<Vec<Block>>, cp: u32, w: i32, h: i32, thick: i32) {
+    let slot = glyph_slot(cp)
+    if slot < art.len() && art[slot].len() == 0 {
+        art[slot] = cell_art(cp, w, h, thick)
+    }
+}
+
 /// Builds every drawn character for one cell size.
 fn build_glyphs(w: i32, h: i32, thick: i32) -> Vec<Vec<Block>> {
     let all: Vec<Vec<Block>> = []
@@ -166,19 +181,34 @@ priv fn block_element(mut out: Vec<Block>, cp: u32, w: i32, h: i32) {
     if (q & 8) != 0 { block(mut out, mx, my, w, h) }
 }
 
-/// Turns a per-pixel coverage function into spans, merging equal neighbours.
+/// Turns a per-pixel coverage function into rectangles, merging equal neighbours both
+/// horizontally and vertically.
 priv fn raster(mut out: Vec<Block>, w: i32, h: i32, cover: |f32, f32| -> f32) {
+    let prev_start: u64 = 0
     for y in 0..h {
+        let cur_start = out.len()
+        let yf = y.to_f32()
         let start: i32 = 0
         let last: f32 = 0.0
         for x in 0..(w + 1) {
-            let c: f32 = if x == w { 0.0 } else { std.f32.clamp(cover(x.to_f32() + 0.5, y.to_f32() + 0.5), 0.0, 1.0) }
+            let c: f32 = if x == w { 0.0 } else { std.f32.clamp(cover(x.to_f32() + 0.5, yf + 0.5), 0.0, 1.0) }
             if (c - last).abs() > 0.02 || x == w {
-                if last > 0.02 { block(mut out, start, y, x, y + 1, last) }
+                if last > 0.02 && x > start {
+                    let xf = start.to_f32()
+                    let wf = (x - start).to_f32()
+                    let merged = for k in prev_start..cur_start {
+                        if out[k].x == xf && out[k].w == wf && out[k].y + out[k].h == yf && (out[k].alpha - last).abs() <= 0.0001 {
+                            out[k].h += 1.0
+                            break true
+                        }
+                    } else { false }
+                    if !merged { out.push(Block { x: xf, y: yf, w: wf, h: 1.0, alpha: last }) }
+                }
                 start = x
                 last = c
             }
         }
+        prev_start = cur_start
     }
 }
 

@@ -4,6 +4,8 @@ namespace vampy
 priv const FACE: u8 = 16
 
 struct Metrics {
+    /// Incremented each time metrics are rebuilt so memoized views invalidate.
+    rev: u64 = 0
     /// Device pixels per point.
     scale: f32 = 1.0
     cell_w: i32 = 8
@@ -27,6 +29,8 @@ struct Metrics {
     faces: [u8; 4] = [16, 17, 18, 19]
     /// Advance of the window's own labels, in points.
     label_adv: f32 = 7.0
+    /// One cell-width period of the curly underline waveform (`y` is offset from `mid`).
+    curly: Vec<Block> = []
     art: Vec<Vec<Block>> = []
 }
 
@@ -84,19 +88,54 @@ priv fn advance(sh: ui.Window, size: f32, face: u8) -> f32 needs { ui.WindowHost
     sh.measure_text("MMMMMMMMMMMMMMMMMMMM", size, face, "") / 20.0
 }
 
+priv fn build_curly(cell_w: i32, thick: i32, scale: f32) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let t = thick.to_f32()
+    let period = cell_w.to_f32()
+    let high = std.f32.max(t, 1.5 * scale)
+    let from: f32 = 0.0
+    let level: f32 = 0.0
+    let at: f32 = 0.0
+    while at <= period {
+        let up = if at < period { std.f32.round(std.f32.sin((at + 0.5) / period * 6.2831853) * high) } else { level }
+        if up != level || at >= period {
+            if at > from { out.push(Block { x: from, y: -level, w: at - from, h: t, alpha: 1.0 }) }
+            from = at
+            level = up
+        }
+        at += 1.0
+    }
+    out
+}
+
 /// Fits the cell to whole device pixels: the width by nudging the font size a few percent, the
 /// height as `line-height` times the font size. The host rounds sizes to a sixteenth of a point and
 /// then a quarter of a pixel, so a small error is left over.
 fn measure(sh: ui.Window, conf: Config, zoom: f32, scale: f32, faces: [u8; 4]) -> Metrics needs { ui.WindowHost } {
     let want = std.f32.clamp(conf.font_size + zoom, 6.0, 72.0)
     let face = faces[0]
-    let per_pt = std.f32.max(advance(sh, 64.0, face) / 64.0, 0.2)
+    let adv0 = advance(sh, 64.0, face) / 64.0
+    let per_pt = std.f32.max(adv0, 0.2)
     let cell_w = std.num.max<i32>(4, std.f32.round(want * per_pt * scale).to_i32())
-    let size = std.f32.max(std.f32.round(cell_w.to_f32() / (per_pt * scale) * 16.0) / 16.0, 6.0)
+    let base_size = std.f32.max(std.f32.round(cell_w.to_f32() / (per_pt * scale) * 16.0) / 16.0, 6.0)
+    let size = base_size
+    let best_err = (std.f32.round(base_size * scale * 4.0) / 4.0 * adv0 - cell_w.to_f32()).abs()
+    for step in [-1.0f32, 1.0f32] {
+        let cand = std.f32.max(base_size + step * 0.0625, 6.0)
+        let err = (std.f32.round(cand * scale * 4.0) / 4.0 * adv0 - cell_w.to_f32()).abs()
+        if err < best_err { best_err = err; size = cand }
+    }
+    let adv: [f32; 4] = [adv0; 4]
     let drift: [f32; 4] = [0.0; 4]
     let chunk: [u64; 4] = [400; 4]
+    let px_size = std.f32.round(size * scale * 4.0) / 4.0
     for i in 0..4 {
-        let off = std.f32.round(size * scale * 4.0) / 4.0 * advance(sh, 64.0, faces[i]) / 64.0 - cell_w.to_f32()
+        let a = if i == 0 || faces[i] == faces[0] { adv0 }
+            else if i == 3 && faces[3] == faces[1] { adv[1] }
+            else if i == 3 && faces[3] == faces[2] { adv[2] }
+            else { advance(sh, 64.0, faces[i]) / 64.0 }
+        adv[i] = a
+        let off = px_size * a - cell_w.to_f32()
         drift[i] = off
         if off.abs() >= 0.0005 { chunk[i] = std.f32.clamp(0.5 / off.abs() + 1.0, 4.0, 400.0).to_u64() }
     }
@@ -115,6 +154,7 @@ fn measure(sh: ui.Window, conf: Config, zoom: f32, scale: f32, faces: [u8; 4]) -
         text_y: (cell_h.to_f32() - text_h) / 2.0 + base.to_f32() - exact
         pad: std.f32.round(conf.padding * scale).to_i32()
         label_adv: advance(sh, LABEL, face)
-        art: build_glyphs(cell_w, cell_h, thick)
+        curly: build_curly(cell_w, thick, scale)
+        art: empty_glyphs()
     }
 }

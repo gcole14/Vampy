@@ -192,3 +192,100 @@ test "combining marks and joined emoji stay whole" {
         term.close()
     }
 }
+
+test "decodes raw cells, styles, bg fills, underlines, and grid_rev" {
+    provide { Lib } {
+        let colors = plain_colors()
+        let pal = palette_256(colors.ansi)
+        let term = Terminal.open(Options { cols: 20, rows: 4 }, colors)?
+        let s = Screen {}
+        feed(term, "\x1b[1;31;48;5;200mA\x1b[22;3;38;2;1;2;3;48;2;4;5;6mB\x1b[0;2mC\x1b[0;7mD\x1b[0;8mE\x1b[0;31mF\r\n")
+        feed(term, "\x1b[4:3;58;2;7;8;9mu\x1b[0m\r\n")
+        feed(term, "\x1b[44m\x1b[K\r\n")
+        feed(term, "\x1b[48;2;9;8;7m\x1b[K")
+        assert term.sync(mut s)
+        assert s.rows[0].text == "ABCDF"
+        assert s.rows[0].runs[0].style == BOLD
+        assert s.rows[0].runs[0].color == Rgb { r: 220, g: 31, b: 58 }
+        assert s.rows[0].fills[0].color == pal[200]
+        assert s.rows[0].runs[1].style == ITALIC
+        assert s.rows[0].runs[1].color == Rgb { r: 1, g: 2, b: 3 }
+        assert s.rows[0].fills[1].color == Rgb { r: 4, g: 5, b: 6 }
+        assert s.rows[0].runs[2].color == mix(colors.foreground, colors.background, 112)
+        assert s.rows[0].runs[3].color == colors.background
+        assert s.rows[0].fills[2].color == colors.foreground
+        // Invisible 'E' is skipped; 'F' starts at col 5 reusing the style_id slot logic.
+        assert s.rows[0].runs[4].col == 5 && s.rows[0].runs[4].color == Rgb { r: 220, g: 31, b: 58 }
+        assert s.rows[1].rules.len() == 1
+        assert s.rows[1].rules[0].kind == RuleKind.Curly
+        assert s.rows[1].rules[0].color == Rgb { r: 7, g: 8, b: 9 }
+        assert s.rows[2].fills.len() == 1 && s.rows[2].fills[0].cols == 20 && s.rows[2].fills[0].color == pal[4]
+        assert s.rows[3].fills.len() == 1 && s.rows[3].fills[0].cols == 20 && s.rows[3].fills[0].color == Rgb { r: 9, g: 8, b: 7 }
+
+        // Move to a normal cell first, then verify a cursor-only move does not bump grid_rev.
+        feed(term, "\x1b[2;5H")
+        assert term.sync(mut s)
+        let rev0 = s.grid_rev
+        let rebuilt0 = s.rebuilt
+        feed(term, "\x1b[2;6H")
+        assert term.sync(mut s)
+        assert s.grid_rev == rev0
+        assert s.rebuilt == rebuilt0
+
+        // Partial update uses next_dirty and bumps grid_rev.
+        feed(term, "\x1b[2;5HZ")
+        assert term.sync(mut s)
+        assert s.grid_rev == rev0 + 1
+        assert s.rebuilt == rebuilt0 + 1
+        assert s.rows[1].runs.len() == 2 && s.rows[1].runs[1].col == 4
+        term.close()
+    }
+}
+
+test "link_at checks hyperlink bit before decoding URI" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 20, rows: 2 }, plain_colors())?
+        feed(term, "a\x1b]8;;https://example.com\x1b\\b\x1b]8;;\x1b\\c")
+        assert term.link_at(0, 0) is .None
+        assert term.link_at(1, 0) is .Some(u) && u == "https://example.com"
+        assert term.link_at(2, 0) is .None
+        term.close()
+    }
+}
+
+test "incremental find matches blocking find" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 20, rows: 4 }, plain_colors())?
+        for i in 0..50 { feed(term, "item ${i}\r\n") }
+        let f = Find.open(term)?
+        f.start_query("item 1")
+        let steps: u64 = 0
+        while steps < 200 {
+            f.feed()
+            let st = f.tick()
+            if st == .Complete { break }
+            steps += 1
+        }
+        assert f.total() == 11
+        f.step(true)
+        assert f.index() is .Some(i) && i == 0
+        assert f.visible(term).len() >= 1
+        f.close()
+        term.close()
+    }
+}
+
+test "compress preserves scrollback text" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 40, rows: 6 }, plain_colors())?
+        for i in 0..400 { feed(term, "scroll-line-${i}-abcdef\r\n") }
+        let act = term.compression_activity()
+        let res = term.compress(true)
+        assert res == .Complete || res == .Unsupported
+        assert term.compression_activity() == act
+        let text = term.screen_text()
+        assert text.contains("scroll-line-0-abcdef")
+        assert text.contains("scroll-line-399-abcdef")
+        term.close()
+    }
+}

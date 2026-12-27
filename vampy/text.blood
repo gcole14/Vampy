@@ -1,6 +1,13 @@
 /// Small text helpers.
 namespace vampy
 
+/// Number of Unicode scalar values in `s`, without allocating.
+fn scalar_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _: u32 in s.chars() { n += 1 }
+    n
+}
+
 /// The code points of `s`.
 fn scalars(s: str) -> Vec<u32> {
     let out: Vec<u32> = []
@@ -38,16 +45,28 @@ fn cut_run(bytes: [u8], at: u64, n: u64) -> u64 {
 /// Everything up to `cols` characters, with an ellipsis if some were cut. Keeps the end when
 /// `tail`, which suits paths.
 fn clip_text(s: str, cols: u64, tail: bool) -> str {
-    let cps = scalars(s)
-    if cps.len() <= cols { return s.clone() }
+    if s.len() <= cols { return s.clone() }
+    let total = scalar_count(s)
+    if total <= cols { return s.clone() }
     if cols == 0 { return "" }
-    let out: Vec<u32> = []
+    let b = std.bytes.Bytes.with_capacity(std.num.min<u64>(s.len(), cols * 4) + 3)
     if tail {
-        out.push(0x2026)
-        for i in (cps.len() - cols + 1)..cps.len() { out.push(cps[i]) }
+        let skip = total - cols + 1
+        b.push_scalar(0x2026)
+        let i: u64 = 0
+        for c: u32 in s.chars() {
+            if i >= skip { b.push_scalar(c) }
+            i += 1
+        }
     } else {
-        for i in 0..(cols - 1) { out.push(cps[i]) }
-        out.push(0x2026)
+        let keep = cols - 1
+        let i: u64 = 0
+        for c: u32 in s.chars() {
+            if i >= keep { break }
+            b.push_scalar(c)
+            i += 1
+        }
+        b.push_scalar(0x2026)
     }
-    from_scalars(out)
+    b.into_str_lossy()
 }

@@ -13,6 +13,8 @@ struct Child {
 struct Launch {
     /// A full command line, program first.
     command: str
+    /// Already-resolved path to the executable, when known.
+    resolved_app: str = ""
     /// Starting directory, or "" for the current one.
     cwd: str = ""
     env: Vec<(str, str)> = []
@@ -67,7 +69,14 @@ priv fn make_pipe(inbound: bool) -> (u64, u64) needs { Win } fails { std.sys.IoE
 
 fn Child.spawn(io: Io, pane: u32, how: Launch) -> Child needs { Win, std.sys.Env } fails { std.sys.IoError } {
     let program = first_word(how.command)
-    let .Some(app) = find_program(program) else { fail std.sys.io(std.sys.IoKind.NotFound, program) }
+    let app = if how.resolved_app.len() > 0 && is_file(how.resolved_app) {
+        how.resolved_app.clone()
+    } else {
+        match find_program(program) {
+            .Some(p) => p,
+            .None => { fail std.sys.io(std.sys.IoKind.NotFound, program) }
+        }
+    }
 
     let (output, their_out) = make_pipe(true)?
     errdefer win_close(output)

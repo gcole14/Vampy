@@ -3,7 +3,14 @@ namespace ghostty
 
 priv const MAX_VISIBLE: u64 = 512
 
-pub struct Find { priv s: Handle }
+@derive(Copy, Eq, Show)
+pub enum SearchStatus { Running, NeedFeed, Complete }
+
+pub struct Find {
+    priv s: Handle
+    priv buf: Addr
+    priv list: Vec<CSelection>
+}
 
 /// A match in viewport cells. `cols` may run past the row's end when a match wraps.
 @derive(Copy)
@@ -12,13 +19,22 @@ pub struct Match { pub row: u32, pub col: u16, pub end_row: u32, pub end_col: u1
 pub fn Find.open(term: Terminal) -> Find needs { Lib } fails { VtError } {
     let raw: u64 = 0
     check_vt(Lib.search_new(.None, mut raw, term.t))?
-    Find { s: Handle { raw } }
+    let s = Handle { raw }
+    errdefer Lib.search_free(s)
+    let bytes = MAX_VISIBLE * std.mem.size_of<CSelection>()
+    let .Some(buf) = Lib.alloc(.None, bytes) else { fail VtError.OutOfMemory }
+    let blank = CSelection { start: GridRef {}, end: GridRef {} }
+    Find { s, buf, list: Vec.filled(MAX_VISIBLE, blank) }
 }
 
-pub fn Find.close(move f: Find) needs { Lib } { Lib.search_free(f.s) }
+pub fn Find.close(move f: Find) needs { Lib } {
+    let bytes = MAX_VISIBLE * std.mem.size_of<CSelection>()
+    Lib.dealloc(.None, .Some(f.buf), bytes)
+    Lib.search_free(f.s)
+}
 
-/// Searches for `needle`, ignoring ASCII case, and runs to completion.
-pub fn Find.query(f: Find, needle: str) needs { Lib } {
+/// Sets the search needle (case-insensitive ASCII) without running synchronously.
+pub fn Find.start_query(f: Find, needle: str) needs { Lib } {
     let n = needle.len()
     if n == 0 {
         let _ = Lib.search_needle(f.s, 1, .None)
@@ -28,7 +44,24 @@ pub fn Find.query(f: Find, needle: str) needs { Lib } {
     Lib.copy_out(.Some(mem), std.bytes.of_str(needle).view_of(), n)
     let _ = Lib.search_needle(f.s, 1, .Some(CString { ptr: mem.raw, len: n }))
     Lib.dealloc(.None, .Some(mem), n)
-    let _ = Lib.search_run(f.s)
+}
+
+/// Searches for `needle`, ignoring ASCII case, and runs to completion.
+pub fn Find.query(f: Find, needle: str) needs { Lib } {
+    f.start_query(needle)
+    if needle.len() > 0 { let _ = Lib.search_run(f.s) }
+}
+
+/// Pulls new terminal changes into the search engine.
+pub fn Find.feed(f: Find) needs { Lib } {
+    let _ = Lib.search_feed(f.s)
+}
+
+/// Performs one bounded incremental search step.
+pub fn Find.tick(f: Find) -> SearchStatus needs { Lib } {
+    let st: i32 = 2
+    if Lib.search_tick(f.s, mut st) != 0 { return .Complete }
+    match st { 0 => .Running, 1 => .NeedFeed, _ => .Complete }
 }
 
 /// Picks up output that arrived since the last search.
@@ -63,23 +96,18 @@ fn Terminal.match_of(term: Terminal, sel: CSelection, current: bool) -> Option<M
 }
 
 /// Matches visible in the viewport, with the current one last.
-pub fn Find.visible(f: Find, term: Terminal) -> Vec<Match> needs { Lib } {
+pub fn Find.visible(mut f: Find, term: Terminal) -> Vec<Match> needs { Lib } {
     let out: Vec<Match> = []
     let blank = CSelection { start: GridRef {}, end: GridRef {} }
-    let list: Vec<CSelection> = Vec.filled(MAX_VISIBLE, blank)
-    let bytes = MAX_VISIBLE * std.mem.size_of<CSelection>()
-    if Lib.alloc(.None, bytes) is .Some(mem) {
-        let buf = CSelectionBuffer { ptr: mem.raw, cap: MAX_VISIBLE }
-        let code = Lib.search_matches(f.s, 7, mut buf)
-        let n: u64 = if code == 0 { std.num.min<u64>(buf.len, MAX_VISIBLE) } else { 0 }
-        if n > 0 {
-            let into: [CSelection] = list.view_of_mut()
-            Lib.copy_selections(mut into, .Some(mem), n * std.mem.size_of<CSelection>())
-        }
-        Lib.dealloc(.None, .Some(mem), bytes)
-        for i in 0..n {
-            if term.match_of(list[i], false) is .Some(m) { out.push(m) }
-        }
+    let buf = CSelectionBuffer { ptr: f.buf.raw, cap: MAX_VISIBLE }
+    let code = Lib.search_matches(f.s, 7, mut buf)
+    let n: u64 = if code == 0 { std.num.min<u64>(buf.len, MAX_VISIBLE) } else { 0 }
+    if n > 0 {
+        let into: [CSelection] = f.list.view_of_mut()
+        Lib.copy_selections(mut into, .Some(f.buf), n * std.mem.size_of<CSelection>())
+    }
+    for i in 0..n {
+        if term.match_of(f.list[i], false) is .Some(m) { out.push(m) }
     }
     let sel = blank
     if Lib.search_selection(f.s, 5, mut sel) == 0 {

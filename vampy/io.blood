@@ -35,6 +35,7 @@ enum Op { Free, Read { pane: u32 }, Write { pane: u32 }, Watch }
 
 struct Io {
     priv port: u64
+    priv quit_ev: u64
     priv base: u64
     priv ops: Vec<Op>
     priv free: Vec<u32>
@@ -44,9 +45,12 @@ fn Io.open() -> Io needs { Win } fails { std.sys.IoError } {
     let port = Win.create_iocp(std.u64.MAX, 0, 0, 1)
     if !win_valid(port) { fail win_error("completion port") }
     errdefer win_close(port)
+    let quit_ev = Win.create_event(.None, 1, 0, .None)
+    if !win_valid(quit_ev) { fail win_error("quit event") }
+    errdefer win_close(quit_ev)
     // Reserve address space only; blocks are committed the first time they are used.
     let .Some(mem) = Win.virtual_alloc(.None, BLOCK * MAX_BLOCKS, 0x2000, 1) else { fail win_error("i/o buffers") }
-    Io { port, base: mem.raw, ops: [], free: [] }
+    Io { port, quit_ev, base: mem.raw, ops: [], free: [] }
 }
 
 fn win_error(what: str) -> std.sys.IoError needs { Win } {
@@ -54,7 +58,7 @@ fn win_error(what: str) -> std.sys.IoError needs { Win } {
 }
 
 /// The worker loop. Run it on its own thread until `Io.shut_down`.
-fn io_forward(port: u64, base: u64, host: u64) needs { Win } {
+fn io_forward(port: u64, base: u64, host: u64, quit_ev: u64) needs { Win } {
     loop {
         let bytes: u32 = 0
         let key: u64 = 0
@@ -63,9 +67,9 @@ fn io_forward(port: u64, base: u64, host: u64) needs { Win } {
         let err: u32 = if ok != 0 { 0 } else { Win.last_error() }
         if key == KEY_QUIT { return }
         let sent = if key >= KEY_JOB {
-            forward(port, host, EV_JOB, bytes, (key - KEY_JOB).to_i64(), at.to_i64())
+            forward(quit_ev, host, EV_JOB, bytes, (key - KEY_JOB).to_i64(), at.to_i64())
         } else if at >= base {
-            forward(port, host, EV_IO, err, ((at - base) / BLOCK).to_i64(), bytes.to_i64())
+            forward(quit_ev, host, EV_IO, err, ((at - base) / BLOCK).to_i64(), bytes.to_i64())
         } else { true }
         if !sent { return }
     }
@@ -73,20 +77,22 @@ fn io_forward(port: u64, base: u64, host: u64) needs { Win } {
 
 /// Posts an event, waiting for room if the window's queue is full: losing a completion would leak
 /// its block and stall a pane. False means the app is shutting down.
-priv fn forward(port: u64, host: u64, kind: u32, mods: u32, a: i64, b: i64) -> bool needs { Win } {
+priv fn forward(quit_ev: u64, host: u64, kind: u32, mods: u32, a: i64, b: i64) -> bool needs { Win } {
     while Win.post_event(host, kind.to_u64(), mods.to_u64(), a, b) == 0 {
-        let bytes: u32 = 0
-        let key: u64 = KEY_FILE
-        let at: u64 = 0
-        // Doubles as a 1 ms sleep that still notices KEY_QUIT.
-        let got = Win.wait_iocp(port, mut bytes, mut key, mut at, 1)
-        if got != 0 && key == KEY_QUIT { return false }
-        if got != 0 || at != 0 { let _ = Win.post_iocp(port, bytes, key, at) }
+        if Win.wait_single(quit_ev, 1) == 0 { return false }
     }
     true
 }
 
-fn Io.shut_down(io: Io) needs { Win } { let _ = Win.post_iocp(io.port, 0, KEY_QUIT, 0) }
+fn Io.shut_down(io: Io) needs { Win } {
+    let _ = Win.set_event(io.quit_ev)
+    let _ = Win.post_iocp(io.port, 0, KEY_QUIT, 0)
+}
+
+fn Io.close(io: Io) needs { Win } {
+    win_close(io.quit_ev)
+    win_close(io.port)
+}
 
 fn Io.attach(io: Io, h: u64) -> bool needs { Win } {
     Win.create_iocp(h, io.port, KEY_FILE, 0) != 0
@@ -138,6 +144,17 @@ fn Io.write(mut io: Io, pane: u32, h: u64, data: [u8]) -> u64 needs { Win } {
     if ok != 0 || Win.last_error() == ERROR_IO_PENDING { return n }
     io.release(block)
     0
+}
+
+/// Copies a completed read out of its block into a caller-owned buffer without shrinking or
+/// zero-filling it. Returns the number of bytes copied.
+fn Io.read_into(io: Io, block: u32, n: u64, mut into: std.bytes.Bytes) -> u64 needs { Win } {
+    let len = std.num.min<u64>(n, BLOCK_CAP)
+    if len == 0 { return 0 }
+    if into.len() < len { into.resize(len, 0) }
+    let out: [u8] = into.slice_mut(0, len)
+    Win.copy_in(mut out, win_ptr(io.at(block) + BLOCK_DATA), len)
+    len
 }
 
 /// Copies a completed read out of its block.

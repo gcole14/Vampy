@@ -229,3 +229,51 @@ test "long runs are not cut inside a ligature" {
     assert cut_run("name ----", 0, 7) == 5
     assert cut_run("ab!==c", 1, 3) == 1
 }
+
+test "scalar_count and clip_text handle ASCII and multibyte text" {
+    assert scalar_count("") == 0
+    assert scalar_count("abc") == 3
+    assert scalar_count("a\u{1f4bb}é") == 3
+    assert clip_text("hello", 5, false) == "hello"
+    assert clip_text("hello world", 5, false) == "hell\u{2026}"
+    assert clip_text("C:\\src\\vampy", 6, true) == "\u{2026}vampy"
+    assert clip_text("a\u{1f4bb}bcd", 3, false) == "a\u{1f4bb}\u{2026}"
+    assert clip_text("a\u{1f4bb}bcd", 3, true) == "\u{2026}cd"
+    assert clip_text("abc", 0, false) == ""
+}
+
+test "raster merges vertical spans and ensure_glyph builds lazily" {
+    let h = 24
+    let arc = cell_art(0x256D, 12, h, 1)
+    let pl = cell_art(0xE0B0, 12, 48, 1)
+    let arc_merged = false
+    for b in arc { if b.h > 1.0 { arc_merged = true } }
+    let pl_merged = false
+    for b in pl { if b.h > 1.0 { pl_merged = true } }
+    assert arc_merged && arc.len() < h.to_u64()
+    assert pl_merged
+    let cache = empty_glyphs()
+    assert cache.len() == 164
+    assert cache[glyph_slot(0x256D)].len() == 0
+    ensure_glyph(mut cache, 0x256D, 12, h, 1)
+    assert cache[glyph_slot(0x256D)].len() == arc.len()
+}
+
+test "url_at_row matches screen_cells across wrapped rows" {
+    provide { ghostty.Lib } {
+        let c = default_config()
+        let term = ghostty.Terminal.open(ghostty.Options { cols: 20, rows: 4 }, c.colors)?
+        term.write(std.bytes.of_str("see https://example.com/very/long/path/here ok").view_of())
+        let s = ghostty.Screen.new()
+        assert term.sync(mut s)
+        let full_cells = screen_cells(s)
+        let expected = url_at(full_cells, 10)
+        let fast = url_at_row(s, 0, 10)
+        assert expected is .Some(e) && fast is .Some(f) && e.0 == f.0 && e.1 == f.1 && e.2 == f.2
+        let expected2 = url_at(full_cells, 25)
+        let fast2 = url_at_row(s, 1, 5)
+        assert expected2 is .Some(e2) && fast2 is .Some(f2) && e2.0 == f2.0 && e2.1 == f2.1 && e2.2 == f2.2
+        assert url_at_row(s, 0, 1) is .None
+        term.close()
+    }
+}

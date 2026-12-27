@@ -28,6 +28,9 @@ pub shareable extern service Win {
     priv fn create_iocp(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
     priv fn wait_iocp(port: u64, mut bytes: u32, mut key: u64, mut overlapped: u64, wait_ms: u32) -> i32 = "GetQueuedCompletionStatus"
     priv fn post_iocp(port: u64, bytes: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
+    priv fn create_event(security: Option<WinPtr>, manual_reset: i32, initial: i32, name: Option<WinPtr>) -> u64 = "CreateEventW"
+    priv fn set_event(h: u64) -> i32 = "SetEvent"
+    priv fn wait_single(h: u64, wait_ms: u32) -> u32 = "WaitForSingleObject"
     priv fn read_file(h: Option<WinPtr>, buf: Option<WinPtr>, len: u32, mut got: Option<WinU32>, overlapped: Option<WinPtr>) -> i32 = "ReadFile"
     priv fn write_file(h: Option<WinPtr>, buf: Option<WinPtr>, len: u32, mut put: Option<WinU32>, overlapped: Option<WinPtr>) -> i32 = "WriteFile"
     priv fn watch_dir(dir: u64, buf: Option<WinPtr>, len: u32, subtree: i32, filter: u32, mut got: u32, overlapped: Option<WinPtr>, done: Option<WinPtr>) -> i32 = "ReadDirectoryChangesW"
@@ -65,6 +68,9 @@ pub shareable extern service Win {
     priv fn file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
 
     // user32 and shell32
+    priv fn monitor_from_window(hwnd: Option<WinPtr>, flags: u32) -> u64 = "MonitorFromWindow"
+    priv fn monitor_info(mon: u64, @ptr mut info: [u8]) -> i32 = "GetMonitorInfoW"
+    priv fn display_settings(@ptr device: [u16], mode: u32, @ptr mut devmode: [u8]) -> i32 = "EnumDisplaySettingsW"
     priv fn vk_scan(ch: u16) -> i16 = "VkKeyScanW"
     priv fn map_vk(code: u32, kind: u32) -> u32 = "MapVirtualKeyW"
     priv fn key_state(vk: i32) -> i16 = "GetKeyState"
@@ -134,4 +140,23 @@ fn open_external(target: str) -> bool needs { Win } {
 priv fn is_text_file(path: str) -> bool {
     let p = std.text.lower(path)
     p.ends_with(".conf") || p.ends_with(".txt")
+}
+
+/// Current refresh rate of the monitor hosting `hwnd`, defaulting to 60 Hz.
+fn monitor_refresh_hz(hwnd: Option<WinPtr>) -> u32 needs { Win } {
+    let mon = Win.monitor_from_window(hwnd, 2)
+    if !win_valid(mon) { return 60 }
+    let mi: [u8; 104] = [0; 104]
+    mi[0] = 104
+    if Win.monitor_info(mon, mut mi[..]) == 0 { return 60 }
+    let dev: [u16; 32] = [0; 32]
+    for i in 0..31 {
+        let off = 40 + i * 2
+        dev[i] = mi[off].to_u16() | (mi[off + 1].to_u16() << 8)
+    }
+    let dm: [u8; 220] = [0; 220]
+    dm[68] = 220
+    if Win.display_settings(dev[..], std.u32.MAX, mut dm[..]) == 0 { return 60 }
+    let hz = dm[184].to_u32() | (dm[185].to_u32() << 8) | (dm[186].to_u32() << 16) | (dm[187].to_u32() << 24)
+    if hz >= 30 && hz <= 360 { hz } else { 60 }
 }

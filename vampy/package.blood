@@ -12,11 +12,13 @@ Package {
         symbols: [
             "GetLastError", "SetLastError", "CloseHandle", "GetCurrentProcessId", "VirtualAlloc", "RtlMoveMemory",
             "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus",
+            "CreateEventW", "SetEvent", "WaitForSingleObject",
             "ReadFile", "WriteFile", "ReadDirectoryChangesW", "CreateNamedPipeW", "CreateFileW",
             "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole",
             "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList",
             "GetProcessHeap", "HeapAlloc", "HeapFree", "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject",
             "CreateProcessW", "ResumeThread", "TerminateProcess", "GetExitCodeProcess", "GetFileAttributesW",
+            "MonitorFromWindow", "GetMonitorInfoW", "EnumDisplaySettingsW",
             "VkKeyScanW", "MapVirtualKeyW", "GetKeyState", "MessageBeep", "MessageBoxW", "vampy_live_cb", "ShellExecuteW",
             "blood_ui_post_event", "ui_win_hwnd_for_host", "blood_win_set_titlebar",
         ]

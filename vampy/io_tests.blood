@@ -7,6 +7,7 @@ priv fn run_child(command: str, sizes: Vec<(u16, u16)>, typed: Vec<(str, str)>) 
     let sh = ui.Window.open(200.0, 100.0, "t", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
     let io = Io.open()?
     let port = io.port
+    let quit_ev = io.quit_ev
     let base = io.base
     let host = sh.host_handle()
     let ansi: [ghostty.Rgb; 16] = [ghostty.Rgb { r: 0, g: 0, b: 0 }; 16]
@@ -17,7 +18,7 @@ priv fn run_child(command: str, sizes: Vec<(u16, u16)>, typed: Vec<(str, str)>) 
     let .Some(block) = io.take_block(.Read { pane: 7 }) else { fail std.sys.io(std.sys.IoKind.NotFound, "block") }
     assert io.read(child.output, block)
     scope {
-        let worker = fork { io_forward(port, base, host) }
+        let worker = fork { io_forward(port, base, host, quit_ev) }
         let step: u64 = 0
         let ev = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
         let deadline = std.sys.Clock.now() + 20_000_000_000
@@ -71,6 +72,7 @@ priv fn run_child(command: str, sizes: Vec<(u16, u16)>, typed: Vec<(str, str)>) 
         io.shut_down()
         std.tasks.Task.join_ok(move worker)
     }
+    io.close()
     child.close()
     term.select_all()
     let text = term.selected_text() ?? ""

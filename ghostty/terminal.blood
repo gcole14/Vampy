@@ -308,6 +308,8 @@ fn Terminal.viewport_ref(term: Terminal, x: u16, y: u32) -> Option<GridRef> need
 /// The hyperlink (OSC 8) under a viewport cell.
 pub fn Terminal.link_at(term: Terminal, x: u16, y: u32) -> Option<str> needs { Lib } {
     let .Some(r) = term.viewport_ref(x, y) else { return .None }
+    let raw: u64 = 0
+    if Lib.grid_ref_cell(r, mut raw) != 0 || ((raw >> 45) & 1) == 0 { return .None }
     let bytes = std.bytes.Bytes.zeroed(2048)
     let n: u64 = 0
     let code = {
@@ -317,4 +319,21 @@ pub fn Terminal.link_at(term: Terminal, x: u16, y: u32) -> Option<str> needs { L
     if code != 0 || n == 0 || n > 2048 { return .None }
     bytes.truncate(n)
     .Some(bytes.into_str_lossy())
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompressResult { Unsupported, Pending, Complete }
+
+/// Compresses idle scrollback pages in place without discarding history.
+pub fn Terminal.compress(term: Terminal, full: bool) -> CompressResult needs { Lib } {
+    let res: i32 = 0
+    if Lib.compress(term.t, if full { 1 } else { 0 }, mut res) != 0 { return .Unsupported }
+    match res { 1 => .Pending, 2 => .Complete, _ => .Unsupported }
+}
+
+/// Opaque counter that changes only when compression-relevant terminal state changes.
+pub fn Terminal.compression_activity(term: Terminal) -> u64 needs { Lib } {
+    let out: u64 = 0
+    let _ = Lib.compression_activity(term.t, mut out)
+    out
 }
