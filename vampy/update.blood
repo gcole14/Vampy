@@ -1,7 +1,7 @@
 /// Background update checker and one-click installer via GitHub Releases and WinHTTP.
 namespace vampy
 
-/// Window event: an update check or download finished. `a` = `std.hot.box_new_shared<UpdateEvent>`.
+/// Window event: an update check or download finished. `(a, b)` = packed `std.hot.box_new_shared<UpdateEvent>`.
 priv const EV_UPDATE: u32 = 0x4102
 
 priv const RELEASES_HOST: str = "api.github.com"
@@ -176,9 +176,20 @@ priv fn winhttp_get(host: str, path: str, accept: str, max_bytes: u64) -> std.Re
     .Ok(out.into_vec())
 }
 
+/// Splits a 64-bit handle across the two 32-bit `HostEvent` payload fields (`a` and `b`).
+fn pack_box_id(id: u64) -> (i32, i32) {
+    ((id & 0xFFFF_FFFF).to_u32().to_i32(), (id >> 32).to_u32().to_i32())
+}
+
+/// Reconstructs a 64-bit handle from `HostEvent.a` and `HostEvent.b`.
+fn unpack_box_id(lo: i32, hi: i32) -> u64 {
+    lo.to_u32().to_u64() | (hi.to_u32().to_u64() << 32)
+}
+
 priv fn post_update(host: u64, move ev: UpdateEvent) needs { Win } {
     let box_id = std.hot.box_new_shared<UpdateEvent>(move ev)
-    if Win.post_event(host, EV_UPDATE.to_u64(), 0, box_id.to_i64(), 0) == 0 {
+    let (lo, hi) = pack_box_id(box_id)
+    if Win.post_event(host, EV_UPDATE.to_u64(), 0, lo.to_i64(), hi.to_i64()) == 0 {
         std.hot.box_drop<UpdateEvent>(box_id)
     }
 }

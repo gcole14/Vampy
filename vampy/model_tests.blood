@@ -311,3 +311,14 @@ test "update URL safety and GitHub release JSON parsing" {
     assert !parse_config("auto-update = false\n").auto_update
     assert parse_config("").auto_update
 }
+
+test "update box handle packs cleanly into two i32 event fields" {
+    for sample in [0u64, 1u64, 0xFFFF_FFFFu64, 0x8000_0001_FFFF_FFFFu64, 0xDEAD_BEEF_CAFE_BABEu64, std.u64.MAX] {
+        let (lo, hi) = pack_box_id(sample)
+        assert unpack_box_id(lo, hi) == sample
+    }
+    let id = std.hot.box_new_shared<UpdateEvent>(.UpToDate)
+    let (lo, hi) = pack_box_id(id)
+    let recovered = std.hot.box_into_inner<UpdateEvent>(unpack_box_id(lo, hi))
+    assert recovered is .UpToDate
+}

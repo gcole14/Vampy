@@ -147,7 +147,7 @@ fn Live.on_event(mut l: Live, e: ui.engine.HostEvent, mut scratch: std.bytes.Byt
     }
     if e.kind == EV_JOB { l.app.on_job(e.a.to_u32(), e.b.to_u32(), e.mods); return }
     if e.kind == EV_UPDATE {
-        let ev = std.hot.box_into_inner<UpdateEvent>(e.a.to_u64())
+        let ev = std.hot.box_into_inner<UpdateEvent>(unpack_box_id(e.a, e.b))
         l.app.on_update_event(move ev)
         return
     }
