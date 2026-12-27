@@ -9,6 +9,7 @@ import sys
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 ASSETS = pathlib.Path(__file__).parent.parent / "vampy" / "assets"
+INSTALLER = pathlib.Path(__file__).parent.parent / "installer"
 SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 # Up to this size the face would be a smudge, so it is drawn larger.
 SMALL = 32
@@ -61,10 +62,32 @@ def write_ico(images: list[Image.Image], path: pathlib.Path) -> None:
     path.write_bytes(head + body)
 
 
+def write_wizard_art(art: Image.Image) -> None:
+    """Builds the sidebar (328x628) and header (192x192) PNGs for the Inno Setup wizard."""
+    INSTALLER.mkdir(exist_ok=True)
+    resized(art, 192).save(INSTALLER / "wizard-small.png", optimize=True)
+
+    # Sidebar in Vampy's palette: #0A0A0A ground, subtle #DC1F3A glow and right-edge rule.
+    w, h = 328, 628
+    side = Image.new("RGBA", (w, h), (10, 10, 10, 255))
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(glow)
+    cx, cy = w // 2, int(h * 0.44)
+    for r in range(150, 0, -6):
+        alpha = int(28 * (1.0 - r / 150.0) ** 2)
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(220, 31, 58, alpha))
+    side = Image.alpha_composite(side, glow)
+    logo = resized(art, 210)
+    side.paste(logo, ((w - logo.width) // 2, cy - logo.height // 2), logo)
+    ImageDraw.Draw(side).rectangle((w - 2, 0, w - 1, h - 1), fill=(220, 31, 58, 140))
+    side.convert("RGB").save(INSTALLER / "wizard-side.png", optimize=True)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1:
         clean(Image.open(sys.argv[1])).save(ASSETS / "vampy.png", optimize=True)
     art = Image.open(ASSETS / "vampy.png")
     small = big_face(art)
     write_ico([resized(small if n <= SMALL else art, n) for n in SIZES], ASSETS / "vampy.ico")
-    print("wrote", ASSETS / "vampy.ico")
+    write_wizard_art(art)
+    print("wrote", ASSETS / "vampy.ico", "and installer wizard art")

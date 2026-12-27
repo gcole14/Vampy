@@ -12,18 +12,24 @@ drawn with Direct3D 12 and DirectWrite.
 
 ## Download
 
-Get the zip from [Releases](https://github.com/gcole14/Vampy/releases), unzip it anywhere and run
-`vampy.exe`. Needs 64-bit Windows 11 and a processor with AVX2 (most since 2013). The program is not
-signed, so Windows may ask before the first run: choose "More info", then "Run anyway".
+Get the installer (`Vampy-Setup-*.exe`) or the portable zip from
+[Releases](https://github.com/gcole14/Vampy/releases). The setup wizard installs Vampy for your
+user (or all users), registers it with Windows Search and the Start Menu, and can optionally add
+`vampy` to `PATH` and an "Open in Vampy" File Explorer menu item. Needs 64-bit Windows 11 and a
+processor with AVX2 (most since 2013). The program is not signed, so Windows may ask before the
+first run: choose "More info", then "Run anyway".
 
 ## Build
 
-Needs Blood 0.0.24 on 64-bit Windows 11.
+Needs Blood 0.0.24 on 64-bit Windows 11. Building the setup wizard also needs
+[Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
-    .\build         builds dist\vampy.exe
-    .\build test    runs every check and test first
+    .\build             builds dist\vampy.exe
+    .\build test        runs every check and test first
+    .\build installer   also builds dist\Vampy-Setup-<version>.exe
 
-`dist\` is self-contained: keep `ghostty-vt.dll` and `fonts\` beside `vampy.exe`. Nothing is installed.
+`dist\` is self-contained: keep `ghostty-vt.dll` and `fonts\` beside `vampy.exe` if you run the
+portable build directly.
 
     vampy [--dir PATH] [--config FILE] [-e COMMAND ...]
 
