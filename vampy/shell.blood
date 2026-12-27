@@ -10,6 +10,10 @@ namespace vampy
 /// command-line quoting trivial.
 priv const POWERSHELL_HOOK: str = "& { $$o = $$function:prompt; $$function:global:prompt = { $$r = & $$o; $$e = [char]27; $$p = $$ExecutionContext.SessionState.Path.CurrentLocation; $$d = if ($$p.Provider.Name -eq 'FileSystem') { $$e + ']9;9;' + $$p.ProviderPath + $$e + '\\' }; $$e + ']133;A' + $$e + '\\' + $$d + ($$r -join '') + $$e + ']133;B' + $$e + '\\' }.GetNewClosure() }"
 
+/// Makes Tab take the grey suggestion when one is showing at the cursor, and complete as usual
+/// otherwise. Skipped if the profile gave Tab another job, or if PSReadLine is too old to suggest.
+const TAB_HOOK: str = "& { try { $$t = 'Microsoft.PowerShell.PSConsoleReadLine' -as [type]; if ($$t -and $$t.GetMethod('AcceptSuggestion') -and (Get-PSReadLineKeyHandler -Chord Tab).Function -eq 'TabCompleteNext') { Set-PSReadLineKeyHandler -Chord Tab -BriefDescription AcceptSuggestionOrComplete -ScriptBlock { $$a = ''; $$b = ''; $$i = 0; [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$$a, [ref]$$i); if ($$i -eq $$a.Length) { [Microsoft.PowerShell.PSConsoleReadLine]::AcceptSuggestion() }; [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$$b, [ref]$$i); if ($$a -ceq $$b) { [Microsoft.PowerShell.PSConsoleReadLine]::TabCompleteNext() } } } } catch {} }"
+
 fn default_shell() -> str needs { Win, std.sys.Env } {
     for name in ["pwsh.exe", "powershell.exe"] {
         if find_program(name) is .Some(_) { return "${name} -NoLogo" }
@@ -31,7 +35,7 @@ fn with_integration(command: str) -> str {
     if stem != "pwsh" && stem != "powershell" { return command.clone() }
     let lower = std.text.lower(command)
     for flag in [" -c", " -f", " -e", " /c", " -noni"] { if lower.contains(flag) { return command.clone() } }
-    "${command} -NoExit -Command \"${POWERSHELL_HOOK}\""
+    "${command} -NoExit -Command \"${POWERSHELL_HOOK}; ${TAB_HOOK}\""
 }
 
 /// The environment for a new shell: ours, plus what programs look for in a terminal.

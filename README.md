@@ -40,6 +40,7 @@ Needs Blood 0.0.24 on 64-bit Windows 11.
 | Ctrl+Shift+Enter | zoom a pane |
 | Ctrl+Shift+F | find |
 | Ctrl+Shift+Up / Down | jump between prompts |
+| Tab | take PowerShell 7's grey suggestion, or complete if there is none |
 | Ctrl+C | copy if text is selected, otherwise interrupt |
 | Ctrl+V, Ctrl+Shift+V | paste |
 | Ctrl+Plus / Minus / 0 | text size |

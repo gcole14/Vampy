@@ -176,7 +176,8 @@ const CONFIG_TEMPLATE: str = """
 ## Default: PowerShell 7, then Windows PowerShell, then cmd.
 # command = pwsh -NoLogo
 # working-directory = C:\\src
-## Lets new tabs open in the current directory and enables jumping between prompts.
+## Lets new tabs open in the current directory and enables jumping between prompts. In PowerShell 7,
+## also makes Tab take the grey suggestion.
 # shell-integration = true
 ## Bytes per pane.
 # scrollback-limit = 33554432
