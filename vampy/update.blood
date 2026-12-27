@@ -1,0 +1,256 @@
+/// Background update checker and one-click installer via GitHub Releases and WinHTTP.
+namespace vampy
+
+/// Window event: an update check or download finished. `a` = `std.hot.box_new_shared<UpdateEvent>`.
+priv const EV_UPDATE: u32 = 0x4102
+
+priv const RELEASES_HOST: str = "api.github.com"
+priv const RELEASES_PATH: str = "/repos/gcole14/Vampy/releases/latest"
+priv const MAX_JSON_BYTES: u64 = 1_048_576
+priv const MAX_ASSET_BYTES: u64 = 134_217_728
+
+priv const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000
+priv const WINHTTP_QUERY_STATUS_NUMBER: u32 = 0x2000_0013
+
+struct UpdateInfo {
+    version: str
+    url: str
+    asset_name: str
+    page_url: str
+    is_zip: bool
+}
+
+enum UpdateState {
+    Idle
+    Checking
+    Available { info: UpdateInfo }
+    Downloading { version: str }
+}
+
+enum UpdateEvent {
+    Available { info: UpdateInfo }
+    UpToDate
+    CheckFailed { reason: str, manual: bool }
+    Downloaded { path: str, is_zip: bool }
+    DownloadFailed { info: UpdateInfo, reason: str }
+}
+
+/// Parses `v1.2.3`, `1.2.3`, or `1.2` (ignoring any `-prerelease` suffix).
+fn parse_version(text: str) -> Option<(u32, u32, u32)> {
+    let s = std.text.trim(text).clone()
+    if s.starts_with("v") || s.starts_with("V") { s = s[1..].clone() }
+    let dash = s.find("-") ?? s.len()
+    if dash < s.len() { s = s[..dash].clone() }
+    let parts = std.text.split(s, ".")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let major = std.text.parse_u64(parts[0]) ?? std.u64.MAX
+    let minor = std.text.parse_u64(parts[1]) ?? std.u64.MAX
+    let patch = if parts.len() == 3 { std.text.parse_u64(parts[2]) ?? std.u64.MAX } else { 0 }
+    if major > 99999 || minor > 99999 || patch > 99999 { return .None }
+    .Some((major.to_u32(), minor.to_u32(), patch.to_u32()))
+}
+
+fn is_newer_version(latest: str, current: str) -> bool {
+    let .Some(a) = parse_version(latest) else { return false }
+    let .Some(b) = parse_version(current) else { return false }
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    a.2 > b.2
+}
+
+/// Splits an `https://host/path` URL into `(host, path)`. Rejects non-HTTPS and malformed URLs.
+fn split_https_url(url: str) -> Option<(str, str)> {
+    if !url.starts_with("https://") { return .None }
+    let rest = url["https://".len()..]
+    if rest.len() == 0 || rest.contains(" ") || rest.contains("\r") || rest.contains("\n") { return .None }
+    let cut = rest.find("/") ?? rest.len()
+    let host = rest[..cut].clone()
+    if host.len() == 0 || host.contains("@") || host.contains(":") { return .None }
+    let path = if cut < rest.len() { rest[cut..].clone() } else { "/".clone() }
+    .Some((host, path))
+}
+
+fn is_trusted_url(url: str) -> bool {
+    let .Some((host, _)) = split_https_url(url) else { return false }
+    let low = std.text.lower(host)
+    low == "api.github.com"
+        || low == "github.com"
+        || low == "objects.githubusercontent.com"
+        || low == "release-assets.githubusercontent.com"
+}
+
+fn safe_asset_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c: u32 in name.chars() {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+        if ok && out.len() < 120 { out.push_byte(c.to_u8()) }
+    }
+    if out.len() == 0 { "vampy-update.bin" } else { out.into_str_lossy() }
+}
+
+/// Parses GitHub's `/releases/latest` JSON payload. Prefers the Inno Setup installer over the zip.
+fn parse_release_json(body: [u8]) -> Option<UpdateInfo> {
+    let cur = std.json.Cursor.new(body)
+    let tag = (cur.opt_str("tag_name") catch { _ => .None }) ?? ""
+    if tag.len() == 0 { return .None }
+    let version = if tag.starts_with("v") || tag.starts_with("V") { tag[1..].clone() } else { tag }
+    let page_url = (cur.opt_str("html_url") catch { _ => .None }) ?? "https://github.com/gcole14/Vampy/releases/latest"
+
+    let best_name = ""
+    let best_url = ""
+    let best_zip = false
+    let best_rank: i32 = 0
+
+    let assets_opt = cur.opt_field("assets") catch { _ => .None }
+    if assets_opt is .Some(assets) {
+        let arr = assets
+        loop {
+            let elem = arr.next_elem() catch { _ => .None }
+            let .Some(item) = elem else { break }
+            let name = (item.opt_str("name") catch { _ => .None }) ?? ""
+            let dl = (item.opt_str("browser_download_url") catch { _ => .None }) ?? ""
+            if name.len() == 0 || !is_trusted_url(dl) { continue }
+            let low = std.text.lower(name)
+            let (rank, is_zip): (i32, bool) = if low.ends_with(".exe") && low.contains("setup") { (2, false) }
+                else if low.ends_with(".zip") { (1, true) }
+                else { (0, false) }
+            if rank > best_rank {
+                best_rank = rank
+                best_name = safe_asset_name(name)
+                best_url = dl
+                best_zip = is_zip
+            }
+        }
+    }
+    if best_rank == 0 { return .None }
+    .Some(UpdateInfo { version, url: best_url, asset_name: best_name, page_url, is_zip: best_zip })
+}
+
+priv fn winhttp_get(host: str, path: str, accept: str, max_bytes: u64) -> std.Result<Vec<u8>, str> needs { Win } {
+    let agent_w = std.sys.utf8_to_utf16_nul("Vampy/${VERSION}")
+    let session = Win.http_open(agent_w.view_of(), 0, .None, .None, 0)
+    if session == 0 { return .Err("could not open HTTP session") }
+    defer { let _ = Win.http_close(session) }
+
+    let host_w = std.sys.utf8_to_utf16_nul(host)
+    let conn = Win.http_connect(session, host_w.view_of(), 443, 0)
+    if conn == 0 { return .Err("could not connect to ${host}") }
+    defer { let _ = Win.http_close(conn) }
+
+    let verb_w = std.sys.utf8_to_utf16_nul("GET")
+    let path_w = std.sys.utf8_to_utf16_nul(path)
+    let req = Win.http_open_request(conn, verb_w.view_of(), path_w.view_of(), .None, .None, .None, WINHTTP_FLAG_SECURE)
+    if req == 0 { return .Err("could not create HTTP request") }
+    defer { let _ = Win.http_close(req) }
+
+    let hdr_w = std.sys.utf8_to_utf16_nul(accept)
+    let hdr_opt: Option<[u16]> = if accept.len() > 0 { .Some(hdr_w.view_of()) } else { .None }
+    let sent = Win.http_send(req, hdr_opt, if accept.len() > 0 { std.u32.MAX } else { 0 }, .None, 0, 0, 0)
+    if sent == 0 || Win.http_receive(req, .None) == 0 {
+        return .Err("network request failed")
+    }
+
+    let status: u32 = 0
+    let status_len: u32 = 4
+    let idx: u32 = 0
+    if Win.http_query_status(req, WINHTTP_QUERY_STATUS_NUMBER, .None, mut status, mut status_len, mut idx) == 0 {
+        return .Err("could not read HTTP status")
+    }
+    if status != 200 {
+        return .Err("server returned HTTP ${status}")
+    }
+
+    let out = std.bytes.Bytes.with_capacity(if max_bytes > 65536 { 65536 } else { max_bytes })
+    let chunk: [u8; 16384] = [0; 16384]
+    loop {
+        let read: u32 = 0
+        if Win.http_read(req, mut chunk[..], 16384, mut read) == 0 {
+            return .Err("connection dropped while downloading")
+        }
+        if read == 0 { break }
+        if out.len() + read.to_u64() > max_bytes {
+            return .Err("download exceeded size limit")
+        }
+        out.push_bytes(chunk[..read.to_u64()])
+    }
+    .Ok(out.into_vec())
+}
+
+priv fn post_update(host: u64, move ev: UpdateEvent) needs { Win } {
+    let box_id = std.hot.box_new_shared<UpdateEvent>(move ev)
+    if Win.post_event(host, EV_UPDATE.to_u64(), 0, box_id.to_i64(), 0) == 0 {
+        std.hot.box_drop<UpdateEvent>(box_id)
+    }
+}
+
+/// Runs on a background thread. Fetches the latest GitHub release and posts `EV_UPDATE`.
+fn run_update_check(host: u64, manual: bool) needs { Win } {
+    let res = winhttp_get(RELEASES_HOST, RELEASES_PATH, "Accept: application/vnd.github+json\r\n", MAX_JSON_BYTES)
+    let ev: UpdateEvent = match move res {
+        .Err(reason) => .CheckFailed { reason, manual },
+        .Ok(bytes) => match parse_release_json(bytes.view_of()) {
+            .None => .CheckFailed { reason: "no downloadable release found", manual },
+            .Some(info) => if is_newer_version(info.version, VERSION) { .Available { info } } else { .UpToDate },
+        },
+    }
+    post_update(host, move ev)
+}
+
+/// Runs on a background thread. Downloads the release asset into `%TEMP%\vampy-update\`.
+fn run_update_download(host: u64, move info: UpdateInfo, temp_dir: str) needs { Win, std.sys.Fs } {
+    let .Some((srv, path)) = split_https_url(info.url) else {
+        post_update(host, .DownloadFailed { info, reason: "invalid download URL" })
+        return
+    }
+    if !is_trusted_url(info.url) {
+        post_update(host, .DownloadFailed { info, reason: "untrusted download host" })
+        return
+    }
+    let dir = "${temp_dir}\\vampy-update"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {
+        post_update(host, .DownloadFailed { info, reason: "could not create temp folder" })
+        return
+    } }
+    let dest = "${dir}\\${info.asset_name}"
+    let res = winhttp_get(srv, path, "", MAX_ASSET_BYTES)
+    match move res {
+        .Err(reason) => post_update(host, .DownloadFailed { info, reason }),
+        .Ok(bytes) => {
+            try {
+                std.sys.Fs.write(dest, bytes)?
+                post_update(host, .Downloaded { path: dest, is_zip: info.is_zip })
+            } catch { _ => {
+                post_update(host, .DownloadFailed { info, reason: "could not write update file" })
+            } }
+        }
+    }
+}
+
+/// Builds a detached `cmd.exe` script that waits for `pid` to exit, installs the update, and relaunches `exe`.
+fn apply_update_script(path: str, is_zip: bool, exe: str, pid: u32, extract_dir: str) -> str {
+    let app_dir = folder_of(exe)
+    if is_zip {
+        "@echo off\r\n:wait\r\ntasklist /fi \"PID eq ${pid}\" 2>nul | find \"${pid}\" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\nif exist \"${extract_dir}\" rmdir /s /q \"${extract_dir}\"\r\nmkdir \"${extract_dir}\"\r\ntar -xf \"${path}\" -C \"${extract_dir}\"\r\nif errorlevel 1 exit /b 1\r\nif exist \"${extract_dir}\\vampy.exe\" (\r\n  xcopy /y /e /q \"${extract_dir}\\*\" \"${app_dir}\\\" >nul\r\n) else (\r\n  for /d %%D in (\"${extract_dir}\\*\") do if exist \"%%D\\vampy.exe\" xcopy /y /e /q \"%%D\\*\" \"${app_dir}\\\" >nul\r\n)\r\nrmdir /s /q \"${extract_dir}\" >nul 2>&1\r\ndel /q \"${path}\" >nul 2>&1\r\nstart \"\" \"${exe}\"\r\ndel \"%~f0\" >nul 2>&1\r\n"
+    } else {
+        "@echo off\r\n:wait\r\ntasklist /fi \"PID eq ${pid}\" 2>nul | find \"${pid}\" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)\r\n\"${path}\" /SILENT /CLOSEAPPLICATIONS\r\ndel /q \"${path}\" >nul 2>&1\r\nstart \"\" \"${exe}\"\r\ndel \"%~f0\" >nul 2>&1\r\n"
+    }
+}
+
+/// Writes and starts the detached updater script. Returns true if launched.
+fn launch_update_installer(path: str, is_zip: bool) -> bool needs { Win, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.len() == 0 { return false }
+    let temp = std.sys.Env.var_non_empty("TEMP") ?? folder_of(path)
+    let dir = "${temp}\\vampy-update"
+    let script_path = "${dir}\\apply.cmd"
+    let extract_dir = "${dir}\\extract"
+    let script = apply_update_script(path, is_zip, exe, Win.current_pid(), extract_dir)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(script_path, script)?
+    } catch { _ => { return false } }
+    let verb = std.sys.utf8_to_utf16_nul("open")
+    let file = std.sys.utf8_to_utf16_nul("cmd.exe")
+    let args = std.sys.utf8_to_utf16_nul("/c \"${script_path}\"")
+    Win.shell_execute(0, verb.view_of(), file.view_of(), .Some(args.view_of()), .None, 0) > 32
+}

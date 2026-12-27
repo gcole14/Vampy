@@ -277,3 +277,37 @@ test "url_at_row matches screen_cells across wrapped rows" {
         term.close()
     }
 }
+
+test "update version parsing and comparison" {
+    assert parse_version("v0.0.2") is .Some(v) && v.0 == 0 && v.1 == 0 && v.2 == 2
+    assert parse_version("1.2.3-beta") is .Some(v2) && v2.0 == 1 && v2.1 == 2 && v2.2 == 3
+    assert parse_version("1.2") is .Some(v3) && v3.0 == 1 && v3.1 == 2 && v3.2 == 0
+    assert parse_version("nope") is .None
+    assert is_newer_version("v0.0.2", "0.0.1")
+    assert is_newer_version("0.1.0", "0.0.9")
+    assert is_newer_version("1.0.0", "0.9.9")
+    assert !is_newer_version("v0.0.1", "0.0.1")
+    assert !is_newer_version("0.0.1", "0.0.2")
+}
+
+test "update URL safety and GitHub release JSON parsing" {
+    assert is_trusted_url("https://github.com/gcole14/Vampy/releases/download/v0.0.2/Vampy-Setup-0.0.2.exe")
+    assert is_trusted_url("https://objects.githubusercontent.com/some/path")
+    assert !is_trusted_url("http://github.com/gcole14/Vampy/releases/download/v0.0.2/a.exe")
+    assert !is_trusted_url("https://evil.example/Vampy-Setup-0.0.2.exe")
+    let sample = """
+{"tag_name":"v0.0.2","html_url":"https://github.com/gcole14/Vampy/releases/tag/v0.0.2","assets":[{"name":"Vampy-0.0.2-windows-x64.zip","browser_download_url":"https://github.com/gcole14/Vampy/releases/download/v0.0.2/Vampy-0.0.2-windows-x64.zip"},{"name":"Vampy-Setup-0.0.2.exe","browser_download_url":"https://github.com/gcole14/Vampy/releases/download/v0.0.2/Vampy-Setup-0.0.2.exe"}]}
+"""
+    assert parse_release_json(std.bytes.of_str(sample).view_of()) is .Some(info)
+        && info.version == "0.0.2"
+        && info.asset_name == "Vampy-Setup-0.0.2.exe"
+        && !info.is_zip
+    let zip_only = """
+{"tag_name":"v0.0.3","assets":[{"name":"Vampy-0.0.3-windows-x64.zip","browser_download_url":"https://github.com/gcole14/Vampy/releases/download/v0.0.3/Vampy-0.0.3-windows-x64.zip"}]}
+"""
+    assert parse_release_json(std.bytes.of_str(zip_only).view_of()) is .Some(zinfo)
+        && zinfo.version == "0.0.3"
+        && zinfo.is_zip
+    assert !parse_config("auto-update = false\n").auto_update
+    assert parse_config("").auto_update
+}

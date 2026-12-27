@@ -33,13 +33,14 @@ enum Action {
     Palette
     OpenConfig
     ReloadConfig
+    CheckUpdate
     Fullscreen
     Quit
 }
 
 struct Command { action: Action, name: str, label: str }
 
-priv const COMMANDS: [(Action, str, str); 42] = [
+priv const COMMANDS: [(Action, str, str); 43] = [
     (.NewTab, "new_tab", "new tab"),
     (.NewWindow, "new_window", "new window"),
     (.Close, "close", "close pane"),
@@ -80,6 +81,7 @@ priv const COMMANDS: [(Action, str, str); 42] = [
     (.Palette, "command_palette", "command palette"),
     (.OpenConfig, "open_config", "open config file"),
     (.ReloadConfig, "reload_config", "reload config"),
+    (.CheckUpdate, "check_for_updates", "check for updates"),
     (.Fullscreen, "toggle_fullscreen", "full screen"),
     (.Quit, "quit", "quit"),
 ]

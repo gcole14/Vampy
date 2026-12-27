@@ -78,6 +78,16 @@ pub shareable extern service Win {
     priv fn message_beep(kind: u32) -> i32 = "MessageBeep"
     priv fn shell_execute(owner: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: Option<[u16]>, @ptr dir: Option<[u16]>, show: i32) -> u64 = "ShellExecuteW"
 
+    // winhttp
+    priv fn http_open(@ptr agent: [u16], access: u32, @ptr proxy: Option<[u16]>, @ptr bypass: Option<[u16]>, flags: u32) -> u64 = "WinHttpOpen"
+    priv fn http_connect(session: u64, @ptr server: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
+    priv fn http_open_request(conn: u64, @ptr verb: [u16], @ptr path: [u16], @ptr ver: Option<[u16]>, @ptr referrer: Option<[u16]>, accept: Option<WinPtr>, flags: u32) -> u64 = "WinHttpOpenRequest"
+    priv fn http_send(req: u64, @ptr headers: Option<[u16]>, headers_len: u32, opt: Option<WinPtr>, opt_len: u32, total_len: u32, ctx: u64) -> i32 = "WinHttpSendRequest"
+    priv fn http_receive(req: u64, reserved: Option<WinPtr>) -> i32 = "WinHttpReceiveResponse"
+    priv fn http_query_status(req: u64, level: u32, @ptr name: Option<[u16]>, mut buf: u32, mut buf_len: u32, mut index: u32) -> i32 = "WinHttpQueryHeaders"
+    priv fn http_read(req: u64, @ptr mut buf: [u8], to_read: u32, mut read: u32) -> i32 = "WinHttpReadData"
+    priv fn http_close(h: u64) -> i32 = "WinHttpCloseHandle"
+
     // The `ui` host
     priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
     priv fn hwnd_for_host(host: u64) -> Option<WinPtr> = "ui_win_hwnd_for_host"

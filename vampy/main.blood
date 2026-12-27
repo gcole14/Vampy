@@ -93,6 +93,8 @@ priv fn Live.sync_chrome(mut l: Live) needs { ui.WindowHost, Win } {
     for t in l.app.tab_areas { keep.push(t.x.to_f32() * k); keep.push(0.0); keep.push(t.w.to_f32() * k); keep.push(BAR) }
     let q = l.app.plus
     keep.push(q.x.to_f32() * k); keep.push(0.0); keep.push(q.w.to_f32() * k); keep.push(BAR)
+    let u = l.app.update_btn
+    if u.w > 0 { keep.push(u.x.to_f32() * k); keep.push(0.0); keep.push(u.w.to_f32() * k); keep.push(BAR) }
     let _ = Win.set_titlebar(Win.hwnd_for_host(l.sh.host_handle()), BAR, 0, keep.view_of(), (keep.len() / 4).to_u32())
 }
 
@@ -144,6 +146,11 @@ fn Live.on_event(mut l: Live, e: ui.engine.HostEvent, mut scratch: std.bytes.Byt
         return
     }
     if e.kind == EV_JOB { l.app.on_job(e.a.to_u32(), e.b.to_u32(), e.mods); return }
+    if e.kind == EV_UPDATE {
+        let ev = std.hot.box_into_inner<UpdateEvent>(e.a.to_u64())
+        l.app.on_update_event(move ev)
+        return
+    }
     match e.kind {
         2 => l.resized(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0),
         3 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_move(x, y, e.t_ns) }
@@ -309,6 +316,7 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
     l.scene.input_with(mut l.app, ui.Input.Resize { width: w, height: h }, paint, ignore)
     l.app.new_tab(start_dir(args.dir, l.app.home))
     l.app.watch_config()
+    if !offscreen && l.app.conf.auto_update { l.app.request_update_check(false) }
     if args.problem.len() > 0 { l.app.say(args.problem) }
     else if l.app.conf.problems.len() > 0 { l.app.say("vampy.conf ${l.app.conf.problems[0]}") }
 
@@ -326,48 +334,69 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
     0
 }
 
-priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let scratch = std.bytes.Bytes.zeroed(BLOCK_CAP)
     let began = std.sys.Clock.now()
     let keys = args.keys.clone()
     let wait: u64 = 0
-    loop {
-        let n = {
-            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
-            ui.poll_live(host, wait, mut into, Win.live_cb(), id)
-        }
-        let l = std.hot.box_take<Live>(id)
-        l.app.now = std.sys.Clock.now()
-        for i in 0..n {
-            l.on_event(events.get(i), mut scratch)
-            if l.app.quit { break }
-        }
-        let next = if l.app.quit { 0 } else { l.app.tick() }
-        if !l.app.quit { l.settle() }
-        let age = l.app.now - l.drawn_ns
-        if !l.app.quit && (l.app.dirty || l.app.refit || l.app.chrome_stale || l.sh.has_pending_submit()) {
-            if age >= l.frame_ns || n < 64 && !l.app.busy {
-                l.frame()
-                l.drawn_ns = std.sys.Clock.now()
-                wait = if l.sh.has_pending_submit() { 1 } else { next }
-            } else { wait = std.num.min<u64>(next, (l.frame_ns - age + 999_999) / 1_000_000) }
-        } else { wait = next }
-        l.app.busy = false
-        if args.shot.len() > 0 {
-            wait = std.num.min<u64>(wait, 10)
-            let up = (std.sys.Clock.now() - began) / 1_000_000
-            if keys.len() > 0 && up > args.wait_ms / 2 { l.app.type_keys(keys); keys = "" }
-            if up > args.wait_ms {
-                l.app.dirty = true
-                l.frame()
-                let _ = l.sh.screenshot(args.shot)
-                l.app.quit = true
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        loop {
+            let n = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
+                ui.poll_live(host, wait, mut into, Win.live_cb(), id)
             }
+            let l = std.hot.box_take<Live>(id)
+            l.app.now = std.sys.Clock.now()
+            for i in 0..n {
+                l.on_event(events.get(i), mut scratch)
+                if l.app.quit { break }
+            }
+            let next = if l.app.quit { 0 } else { l.app.tick() }
+            if !l.app.quit {
+                l.settle()
+                if l.app.want_update_check {
+                    l.app.want_update_check = false
+                    let manual = l.app.update_manual
+                    tasks.push_linear(fork { run_update_check(host, manual) })
+                }
+                if l.app.want_update_download.take() is .Some(info) {
+                    let temp = std.sys.Env.var_non_empty("TEMP") ?? l.app.home.clone()
+                    let info_id = std.hot.box_new_shared<UpdateInfo>(move info)
+                    let temp_id = std.hot.box_new_shared<str>(move temp)
+                    tasks.push_linear(fork {
+                        let d_info = std.hot.box_into_inner<UpdateInfo>(info_id)
+                        let d_temp = std.hot.box_into_inner<str>(temp_id)
+                        run_update_download(host, move d_info, d_temp)
+                    })
+                }
+            }
+            let age = l.app.now - l.drawn_ns
+            if !l.app.quit && (l.app.dirty || l.app.refit || l.app.chrome_stale || l.sh.has_pending_submit()) {
+                if age >= l.frame_ns || n < 64 && !l.app.busy {
+                    l.frame()
+                    l.drawn_ns = std.sys.Clock.now()
+                    wait = if l.sh.has_pending_submit() { 1 } else { next }
+                } else { wait = std.num.min<u64>(next, (l.frame_ns - age + 999_999) / 1_000_000) }
+            } else { wait = next }
+            l.app.busy = false
+            if args.shot.len() > 0 {
+                wait = std.num.min<u64>(wait, 10)
+                let up = (std.sys.Clock.now() - began) / 1_000_000
+                if keys.len() > 0 && up > args.wait_ms / 2 { l.app.type_keys(keys); keys = "" }
+                if up > args.wait_ms {
+                    l.app.dirty = true
+                    l.frame()
+                    let _ = l.sh.screenshot(args.shot)
+                    l.app.quit = true
+                }
+            }
+            let quit = l.app.quit || !l.sh.is_open()
+            std.hot.box_put<Live>(id, move l)
+            if quit { break }
         }
-        let quit = l.app.quit || !l.sh.is_open()
-        std.hot.box_put<Live>(id, move l)
-        if quit { return }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
 }
 

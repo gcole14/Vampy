@@ -49,6 +49,7 @@ priv fn hover_stamp(h: Hover) -> u64 {
         .Tab { i } => mix_stamp(1, i),
         .TabClose { i } => mix_stamp(2, i),
         .Plus => 3,
+        .Update => 4,
     }
 }
 
@@ -390,6 +391,29 @@ priv fn draw_bar(a: App, p: Pen, c: Chrome, mut v: ui.View<u8>) {
         draw_underline(a, p, c, Area { x: t.x, y: bar, w: t.w - a.px(2.0), h: 0 }, on, a.tabs[i].progress, mut v)
     }
     let _ = p.label(mut v, "+", a.plus.x + a.px(12.0), 0, bar, false, ink(if a.hover == Hover.Plus { c.text } else { c.faint }))
+    if a.update_btn.w > 0 {
+        let u = a.update_btn
+        match a.update {
+            .Available { info } => {
+                let hot = a.hover == Hover.Update
+                let t = std.num.max<i32>(1, a.px(1.0))
+                p.area(mut v, Area { x: u.x - t, y: u.y - t, w: u.w + 2 * t, h: u.h + 2 * t }, ink(c.accent))
+                p.area(mut v, u, ink(if hot { c.accent } else { c.panel }))
+                let label = "UPDATE ${info.version}"
+                let lw = (scalar_count(label).to_f32() * p.adv / p.k).to_i32()
+                let _ = p.label(mut v, label, u.x + (u.w - lw) / 2, u.y, u.h, true, ink(if hot { c.ground } else { c.accent }))
+            }
+            .Downloading { .. } => {
+                let t = std.num.max<i32>(1, a.px(1.0))
+                p.area(mut v, Area { x: u.x - t, y: u.y - t, w: u.w + 2 * t, h: u.h + 2 * t }, ink(c.rule))
+                p.area(mut v, u, ink(c.panel))
+                let label = "UPDATING…"
+                let lw = (scalar_count(label).to_f32() * p.adv / p.k).to_i32()
+                let _ = p.label(mut v, label, u.x + (u.w - lw) / 2, u.y, u.h, false, ink(c.dim))
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The active tab's mark: a thick rule with a torn lower edge. Task progress fills it instead, and

@@ -20,11 +20,13 @@ Package {
             "CreateProcessW", "ResumeThread", "TerminateProcess", "GetExitCodeProcess", "GetFileAttributesW",
             "MonitorFromWindow", "GetMonitorInfoW", "EnumDisplaySettingsW",
             "VkKeyScanW", "MapVirtualKeyW", "GetKeyState", "MessageBeep", "MessageBoxW", "vampy_live_cb", "ShellExecuteW",
+            "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest", "WinHttpSendRequest",
+            "WinHttpReceiveResponse", "WinHttpQueryHeaders", "WinHttpReadData", "WinHttpCloseHandle",
             "blood_ui_post_event", "ui_win_hwnd_for_host", "blood_win_set_titlebar",
         ]
         windows: Link {
             // Builds the Visual C++ runtime in, since a fresh Windows does not have vcruntime140.dll.
-            libs: ["libvcruntime", "user32", "shell32"]
+            libs: ["libvcruntime", "user32", "shell32", "winhttp"]
             // No console window of its own.
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }

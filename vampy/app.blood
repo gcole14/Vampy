@@ -47,7 +47,7 @@ enum Drag {
 }
 
 @derive(Copy, Eq)
-enum Hover { None, Tab { i: u64 }, TabClose { i: u64 }, Plus }
+enum Hover { None, Tab { i: u64 }, TabClose { i: u64 }, Plus, Update }
 
 @derive(Copy, Eq)
 priv struct LinkKey { pane: u32 = 0, col: u16 = 0, row: u16 = 0, grid_rev: u64 = 0 }
@@ -75,6 +75,11 @@ struct App {
     dividers: Vec<Divider> = []
     tab_areas: Vec<Area> = []
     plus: Area = Area {}
+    update_btn: Area = Area {}
+    update: UpdateState = .Idle
+    update_manual: bool = false
+    want_update_check: bool = false
+    want_update_download: Option<UpdateInfo> = .None
     focused: bool = true
     overlay: Overlay = .None
     finder: Option<Finder> = .None
@@ -163,7 +168,27 @@ fn App.relayout(mut a: App) needs { ghostty.Lib } {
     let bar = a.px(BAR)
     let left = a.px(8.0)
     let plus = a.px(36.0)
-    let room = std.num.max<i32>(a.w - left - plus - a.px(CAPTION) - a.px(24.0), 0)
+    let btn_text = match a.update {
+        .Available { info } => "UPDATE ${info.version}",
+        .Downloading { .. } => "UPDATING…",
+        _ => "",
+    }
+    let btn_room: i32 = if btn_text.len() > 0 {
+        let bw = (scalar_count(btn_text).to_f32() * a.m.label_adv * a.m.scale).to_i32() + a.px(20.0)
+        let bh = std.num.max<i32>(bar - a.px(12.0), a.px(18.0))
+        let bx = a.w - a.px(CAPTION) - bw - a.px(8.0)
+        if bx > left + plus + a.px(40.0) {
+            a.update_btn = Area { x: bx, y: (bar - bh) / 2, w: bw, h: bh }
+            bw + a.px(12.0)
+        } else {
+            a.update_btn = Area {}
+            0
+        }
+    } else {
+        a.update_btn = Area {}
+        0
+    }
+    let room = std.num.max<i32>(a.w - left - plus - a.px(CAPTION) - btn_room - a.px(24.0), 0)
     let each = std.num.min<i32>(a.px(TAB_MAX), room / a.tabs.len().to_i32())
     for i in 0..a.tabs.len() {
         a.tab_areas.push(Area { x: left + i.to_i32() * each, y: 0, w: each, h: bar })
@@ -720,6 +745,7 @@ fn App.run(mut a: App, action: Action) -> bool needs { Win, ghostty.Lib, std.sys
         .Palette => { a.overlay = .Palette { query: "", pick: 0, matches: commands() }; a.dirty = true; a.cursor_stale = true }
         .OpenConfig => a.open_config(),
         .ReloadConfig => { a.load_config(); a.say(if a.conf.problems.len() == 0 { "config reloaded" } else { a.conf.problems[0].clone() }) }
+        .CheckUpdate => a.request_update_check(true),
         .Fullscreen => a.want_fullscreen = true,
         .Quit => a.quit = true,
     }
@@ -803,4 +829,70 @@ priv fn App.open_config(mut a: App) needs { Win, std.sys.Fs } {
 fn App.watch_config(mut a: App) needs { Win } {
     let dir = folder_of(a.conf_path)
     if a.conf_dir == 0 && is_dir(dir) { a.conf_dir = a.io.watch(dir) }
+}
+
+// Updates
+
+fn App.request_update_check(mut a: App, manual: bool) {
+    match a.update {
+        .Idle => {
+            a.update = .Checking
+            a.update_manual = manual
+            a.want_update_check = true
+            if manual { a.say("checking for updates…") }
+        }
+        .Available { info } => {
+            if manual { a.say("Vampy ${info.version} is available — click Update in the title bar") }
+        }
+        .Checking => { if manual { a.say("already checking for updates…") } }
+        .Downloading { version } => { if manual { a.say("downloading Vampy ${version}…") } }
+    }
+}
+
+fn App.request_update_install(mut a: App) needs { ghostty.Lib } {
+    let info_opt: Option<UpdateInfo> = match a.update {
+        .Available { info } => .Some(info.clone()),
+        _ => .None,
+    }
+    let .Some(info) = info_opt else { return }
+    let ver = info.version.clone()
+    a.want_update_download = .Some(info)
+    a.update = .Downloading { version: ver.clone() }
+    a.say("downloading Vampy ${ver}…")
+    a.relayout()
+}
+
+fn App.on_update_event(mut a: App, move ev: UpdateEvent) needs { Win, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    match move ev {
+        .Available { info } => {
+            let ver = info.version.clone()
+            a.update = .Available { info }
+            a.say("Vampy ${ver} is available — click Update")
+            a.relayout()
+        }
+        .UpToDate => {
+            a.update = .Idle
+            if a.update_manual { a.say("Vampy ${VERSION} is up to date") }
+            a.relayout()
+        }
+        .CheckFailed { reason, manual } => {
+            a.update = .Idle
+            if manual { a.say("update check failed: ${reason}") }
+            a.relayout()
+        }
+        .Downloaded { path, is_zip } => {
+            if launch_update_installer(path, is_zip) {
+                a.quit = true
+            } else {
+                a.update = .Idle
+                a.say("could not launch updater")
+                a.relayout()
+            }
+        }
+        .DownloadFailed { info, reason } => {
+            a.update = .Available { info }
+            a.say("update failed: ${reason}")
+            a.relayout()
+        }
+    }
 }

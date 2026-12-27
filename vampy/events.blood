@@ -439,6 +439,7 @@ fn App.close_box(a: App, i: u64) -> Area {
 }
 
 priv fn App.bar_hit(a: App) -> Hover {
+    if a.update_btn.w > 0 && a.update_btn.has(a.x, a.y) { return .Update }
     if a.plus.has(a.x, a.y) { return .Plus }
     for i in 0..a.tab_areas.len() {
         if a.tab_areas[i].has(a.x, a.y) { return if a.close_box(i).has(a.x, a.y) { Hover.TabClose { i } } else { Hover.Tab { i } } }
@@ -448,6 +449,7 @@ priv fn App.bar_hit(a: App) -> Hover {
 
 priv fn App.bar_press(mut a: App, button: u32) needs { Win, ghostty.Lib, std.sys.Env } {
     match a.bar_hit() {
+        .Update => { if button == 0 { a.request_update_install() } }
         .Plus => { if button == 0 { let dir = a.next_dir(); a.new_tab(dir) } }
         .Tab { i } => { if button == 0 { a.go_tab(i) } else if button == 2 { a.close_tab(i) } }
         .TabClose { i } => { if button == 0 || button == 2 { a.close_tab(i) } }

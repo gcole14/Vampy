@@ -20,6 +20,7 @@ struct Config {
     shell_integration: bool = true
     copy_on_select: bool = false
     confirm_paste: bool = true
+    auto_update: bool = true
     binds: Vec<Bind> = []
     /// Problems found while parsing, ready to show.
     problems: Vec<str> = []
@@ -115,6 +116,7 @@ priv fn Config.set(mut c: Config, key: str, value: str) -> SetResult {
         "shell-integration" => match parse_flag(value) { .Some(v) => { c.shell_integration = v; .Ok }, .None => .Bad },
         "copy-on-select" => match parse_flag(value) { .Some(v) => { c.copy_on_select = v; .Ok }, .None => .Bad },
         "clipboard-paste-protection" => match parse_flag(value) { .Some(v) => { c.confirm_paste = v; .Ok }, .None => .Bad },
+        "auto-update" => match parse_flag(value) { .Some(v) => { c.auto_update = v; .Ok }, .None => .Bad },
         "keybind" => c.set_bind(value),
         _ => .Unknown,
     }
@@ -183,6 +185,7 @@ const CONFIG_TEMPLATE: str = """
 # scrollback-limit = 33554432
 # copy-on-select = false
 # clipboard-paste-protection = true
+# auto-update = true
 
 ## Use =none to give a key back to the program. Command names are listed in README.md.
 # keybind = ctrl+shift+d=split_right
