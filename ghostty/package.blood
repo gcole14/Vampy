@@ -4,7 +4,7 @@
 /// any executable that links this package.
 Package {
     name: "ghostty"
-    version: "0.1.0"
+    version: "0.0.1"
     caps: []
     ffi: Ffi {
         symbols: ["ghostty_*", "vampy_vt_*", "RtlMoveMemory"]

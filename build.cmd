@@ -14,6 +14,7 @@ if /i "%~1"=="test" (
 if not exist dist mkdir dist
 blood build vampy.main --release -o dist\vampy.exe || exit /b 1
 copy /y ghostty\vendor\bin\ghostty-vt.dll dist\ >nul || exit /b 1
-copy /y ghostty\vendor\LICENSE dist\ghostty-LICENSE.txt >nul || exit /b 1
+copy /y LICENSE dist\LICENSE.txt >nul || exit /b 1
+xcopy /y /i /e /q licenses dist\licenses >nul || exit /b 1
 xcopy /y /i /e /q vampy\assets\fonts dist\fonts >nul || exit /b 1
 echo Done: %CD%\dist\vampy.exe

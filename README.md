@@ -10,6 +10,12 @@ drawn with Direct3D 12 and DirectWrite.
 
 ![Split panes and the command palette](docs/palette.png)
 
+## Download
+
+Get the zip from [Releases](https://github.com/gcole14/Vampy/releases), unzip it anywhere and run
+`vampy.exe`. Needs 64-bit Windows 11 and a processor with AVX2 (most since 2013). The program is not
+signed, so Windows may ask before the first run: choose "More info", then "Run anyway".
+
 ## Build
 
 Needs Blood 0.0.24 on 64-bit Windows 11.
@@ -83,3 +89,8 @@ rules for box-drawing characters follow Ghostty's.
 The built-in font is [OpenMono](https://openmono.com) Nerd 1.002 by Anomaly, based on Iosevka, under
 the SIL Open Font License 1.1. Its icons come from Nerd Fonts. All licences are in
 `vampy/assets/fonts/` and travel with the build.
+
+## Licence
+
+MIT: see [LICENSE](LICENSE). The licences of everything Vampy is built from are in
+[licenses](licenses/README.md).

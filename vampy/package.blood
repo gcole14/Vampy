@@ -1,7 +1,7 @@
 /// `vampy`: a terminal for Windows, drawn with `ui` and emulated by libghostty.
 Package {
     name: "vampy"
-    version: "0.1.0"
+    version: "0.0.1"
     entry: "vampy.main"
     deps: [
         Dep { name: "ghostty", allow_ffi: true }
@@ -21,7 +21,8 @@ Package {
             "blood_ui_post_event", "ui_win_hwnd_for_host", "blood_win_set_titlebar",
         ]
         windows: Link {
-            libs: ["user32", "shell32"]
+            // Builds the Visual C++ runtime in, since a fresh Windows does not have vcruntime140.dll.
+            libs: ["libvcruntime", "user32", "shell32"]
             // No console window of its own.
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }

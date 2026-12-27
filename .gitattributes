@@ -8,3 +8,4 @@
 # Third-party licence texts, kept byte for byte
 vampy/assets/fonts/** -text
 ghostty/vendor/** -text
+licenses/** -text
