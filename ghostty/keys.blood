@@ -1,0 +1,37 @@
+/// Physical key codes (`GhosttyKey`), named after the US layout.
+namespace ghostty
+
+/// Digits run from `KEY_0` to `KEY_0 + 9`, letters from `KEY_A` to `KEY_A + 25`,
+/// function keys from `KEY_F1`, keypad digits from `KEY_PAD_0`.
+pub const KEY_0: i32 = 6
+pub const KEY_A: i32 = 20
+pub const KEY_C: i32 = 22
+pub const KEY_PAD_0: i32 = 80
+pub const KEY_PAD_ENTER: i32 = 97
+pub const KEY_F1: i32 = 121
+pub const KEY_BACKQUOTE: i32 = 1
+pub const KEY_BACKSLASH: i32 = 2
+pub const KEY_BRACKET_LEFT: i32 = 3
+pub const KEY_BRACKET_RIGHT: i32 = 4
+pub const KEY_COMMA: i32 = 5
+pub const KEY_EQUAL: i32 = 16
+pub const KEY_MINUS: i32 = 46
+pub const KEY_PERIOD: i32 = 47
+pub const KEY_QUOTE: i32 = 48
+pub const KEY_SEMICOLON: i32 = 49
+pub const KEY_SLASH: i32 = 50
+pub const KEY_BACKSPACE: i32 = 53
+pub const KEY_ENTER: i32 = 58
+pub const KEY_SPACE: i32 = 63
+pub const KEY_TAB: i32 = 64
+pub const KEY_DELETE: i32 = 68
+pub const KEY_END: i32 = 69
+pub const KEY_HOME: i32 = 71
+pub const KEY_INSERT: i32 = 72
+pub const KEY_PAGE_DOWN: i32 = 73
+pub const KEY_PAGE_UP: i32 = 74
+pub const KEY_DOWN: i32 = 75
+pub const KEY_LEFT: i32 = 76
+pub const KEY_RIGHT: i32 = 77
+pub const KEY_UP: i32 = 78
+pub const KEY_ESCAPE: i32 = 120

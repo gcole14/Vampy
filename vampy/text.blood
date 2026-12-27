@@ -1,0 +1,53 @@
+/// Small text helpers.
+namespace vampy
+
+/// The code points of `s`.
+fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in s.chars() { out.push(c) }
+    out
+}
+
+fn from_scalars(cps: Vec<u32>) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in cps { b.push_scalar(c) }
+    b.into_str_lossy()
+}
+
+/// The folder part of a Windows path, or "". `std.path.parent` only knows forward slashes.
+fn folder_of(path: str) -> str {
+    let cut = std.num.max<u64>(std.text.rfind(path, "\\") ?? 0, std.text.rfind(path, "/") ?? 0)
+    path[..cut].clone()
+}
+
+priv fn is_mark(b: u8) -> bool { b > 0x20 && b < 0x7F && !(b >= 0x30 && b <= 0x39) && !((b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A) }
+
+/// How many of the bytes from `at` to draw as one piece, given room for about `n`. Never ends inside
+/// a ligature such as `=>`, and keeps a line typed as `----`, `====` or `____` whole, since a cut
+/// would show as a gap. A long line may exceed `n`.
+fn cut_run(bytes: [u8], at: u64, n: u64) -> u64 {
+    let b = bytes[at]
+    let same: u64 = 1
+    while at + same < bytes.len() && bytes[at + same] == b { same += 1 }
+    if same > 2 && (b == 0x2D || b == 0x3D || b == 0x5F) { return same }
+    let k = n
+    while k > 1 && at + k < bytes.len() && is_mark(bytes[at + k - 1]) && is_mark(bytes[at + k]) { k -= 1 }
+    if k == 1 && same > 1 && is_mark(b) { n } else { k }
+}
+
+/// Everything up to `cols` characters, with an ellipsis if some were cut. Keeps the end when
+/// `tail`, which suits paths.
+fn clip_text(s: str, cols: u64, tail: bool) -> str {
+    let cps = scalars(s)
+    if cps.len() <= cols { return s.clone() }
+    if cols == 0 { return "" }
+    let out: Vec<u32> = []
+    if tail {
+        out.push(0x2026)
+        for i in (cps.len() - cols + 1)..cps.len() { out.push(cps[i]) }
+    } else {
+        for i in 0..(cols - 1) { out.push(cps[i]) }
+        out.push(0x2026)
+    }
+    from_scalars(out)
+}

@@ -1,0 +1,172 @@
+/// All of Vampy's I/O, on one completion port.
+///
+/// Every overlapped operation (pane reads and writes, the config watcher) and every process exit
+/// is reported to a single I/O completion port. One worker thread sleeps on that port and forwards
+/// each completion to the UI thread as a window event. The worker holds no state, so there are no
+/// locks, and with nothing happening neither thread wakes up at all.
+///
+/// Buffers are fixed 64 KiB blocks of native memory: the kernel writes into them behind Blood's
+/// back, so they must never move. A block belongs to the kernel from the call that starts an
+/// operation until its completion event reaches `Io.finish`.
+namespace vampy
+
+/// Window event: an operation finished. `a` = block, `b` = bytes, `mods` = Win32 error.
+priv const EV_IO: u32 = 0x4100
+/// Window event: a pane's root process changed state. `a` = pane, `b` = pid, `mods` = message.
+priv const EV_JOB: u32 = 0x4101
+
+priv const BLOCK: u64 = 65536
+/// `OVERLAPPED` is 32 bytes; data starts on the next cache line.
+priv const BLOCK_DATA: u64 = 64
+const BLOCK_CAP: u64 = 65472
+priv const MAX_BLOCKS: u64 = 1024
+
+priv const KEY_QUIT: u64 = 0
+priv const KEY_FILE: u64 = 1
+/// Job keys carry the pane id above this bit.
+priv const KEY_JOB: u64 = 0x1_0000_0000
+priv const JOB_EXIT_PROCESS: u32 = 7
+priv const JOB_ABNORMAL_EXIT: u32 = 8
+
+priv const ERROR_IO_PENDING: u32 = 997
+
+@derive(Copy, Eq, Show)
+enum Op { Free, Read { pane: u32 }, Write { pane: u32 }, Watch }
+
+struct Io {
+    priv port: u64
+    priv base: u64
+    priv ops: Vec<Op>
+    priv free: Vec<u32>
+}
+
+fn Io.open() -> Io needs { Win } fails { std.sys.IoError } {
+    let port = Win.create_iocp(std.u64.MAX, 0, 0, 1)
+    if !win_valid(port) { fail win_error("completion port") }
+    errdefer win_close(port)
+    // Reserve address space only; blocks are committed the first time they are used.
+    let .Some(mem) = Win.virtual_alloc(.None, BLOCK * MAX_BLOCKS, 0x2000, 1) else { fail win_error("i/o buffers") }
+    Io { port, base: mem.raw, ops: [], free: [] }
+}
+
+fn win_error(what: str) -> std.sys.IoError needs { Win } {
+    std.sys.win_error_to_io(Win.last_error(), what)
+}
+
+/// The worker loop. Run it on its own thread until `Io.shut_down`.
+fn io_forward(port: u64, base: u64, host: u64) needs { Win } {
+    loop {
+        let bytes: u32 = 0
+        let key: u64 = 0
+        let at: u64 = 0
+        let ok = Win.wait_iocp(port, mut bytes, mut key, mut at, std.u32.MAX)
+        let err: u32 = if ok != 0 { 0 } else { Win.last_error() }
+        if key == KEY_QUIT { return }
+        let sent = if key >= KEY_JOB {
+            forward(port, host, EV_JOB, bytes, (key - KEY_JOB).to_i64(), at.to_i64())
+        } else if at >= base {
+            forward(port, host, EV_IO, err, ((at - base) / BLOCK).to_i64(), bytes.to_i64())
+        } else { true }
+        if !sent { return }
+    }
+}
+
+/// Posts an event, waiting for room if the window's queue is full: losing a completion would leak
+/// its block and stall a pane. False means the app is shutting down.
+priv fn forward(port: u64, host: u64, kind: u32, mods: u32, a: i64, b: i64) -> bool needs { Win } {
+    while Win.post_event(host, kind.to_u64(), mods.to_u64(), a, b) == 0 {
+        let bytes: u32 = 0
+        let key: u64 = KEY_FILE
+        let at: u64 = 0
+        // Doubles as a 1 ms sleep that still notices KEY_QUIT.
+        let got = Win.wait_iocp(port, mut bytes, mut key, mut at, 1)
+        if got != 0 && key == KEY_QUIT { return false }
+        if got != 0 || at != 0 { let _ = Win.post_iocp(port, bytes, key, at) }
+    }
+    true
+}
+
+fn Io.shut_down(io: Io) needs { Win } { let _ = Win.post_iocp(io.port, 0, KEY_QUIT, 0) }
+
+fn Io.attach(io: Io, h: u64) -> bool needs { Win } {
+    Win.create_iocp(h, io.port, KEY_FILE, 0) != 0
+}
+
+fn Io.take_block(mut io: Io, op: Op) -> Option<u32> needs { Win } {
+    let block: u32 = if io.free.len() > 0 { io.free.pop() ?? 0 } else {
+        let next = io.ops.len()
+        if next >= MAX_BLOCKS { return .None }
+        if Win.virtual_alloc(win_ptr(io.base + next * BLOCK), BLOCK, 0x1000, 4) is .None { return .None }
+        io.ops.push(.Free)
+        next.to_u32()
+    }
+    io.ops[block.to_u64()] = op
+    let zero: [u64; 4] = [0; 4]
+    Win.put_words(win_ptr(io.at(block)), zero[..], 32)
+    .Some(block)
+}
+
+fn Io.at(io: Io, block: u32) -> u64 { io.base + block.to_u64() * BLOCK }
+
+fn Io.op(io: Io, block: u32) -> Op {
+    if block.to_u64() < io.ops.len() { io.ops[block.to_u64()] } else { .Free }
+}
+
+fn Io.release(mut io: Io, block: u32) {
+    io.ops[block.to_u64()] = .Free
+    io.free.push(block)
+}
+
+/// Starts a read. The completion arrives as an `EV_IO` even if data was already waiting.
+fn Io.read(mut io: Io, h: u64, block: u32) -> bool needs { Win } {
+    let at = io.at(block)
+    let none: Option<WinU32> = .None
+    let zero: [u64; 4] = [0; 4]
+    Win.put_words(win_ptr(at), zero[..], 32)
+    let ok = Win.read_file(win_ptr(h), win_ptr(at + BLOCK_DATA), BLOCK_CAP.to_u32(), mut none, win_ptr(at))
+    ok != 0 || Win.last_error() == ERROR_IO_PENDING
+}
+
+/// Starts writing up to one block of `data`. Returns how many bytes were accepted.
+fn Io.write(mut io: Io, pane: u32, h: u64, data: [u8]) -> u64 needs { Win } {
+    let n = std.num.min<u64>(data.len, BLOCK_CAP)
+    let .Some(block) = io.take_block(.Write { pane }) else { return 0 }
+    let at = io.at(block)
+    Win.copy_out(win_ptr(at + BLOCK_DATA), data, n)
+    let none: Option<WinU32> = .None
+    let ok = Win.write_file(win_ptr(h), win_ptr(at + BLOCK_DATA), n.to_u32(), mut none, win_ptr(at))
+    if ok != 0 || Win.last_error() == ERROR_IO_PENDING { return n }
+    io.release(block)
+    0
+}
+
+/// Copies a completed read out of its block.
+fn Io.take_bytes(io: Io, block: u32, n: u64, mut into: std.bytes.Bytes) needs { Win } {
+    let len = std.num.min<u64>(n, BLOCK_CAP)
+    into.resize(len, 0)
+    if len == 0 { return }
+    let out: [u8] = into.slice_mut(0, len)
+    Win.copy_in(mut out, win_ptr(io.at(block) + BLOCK_DATA), len)
+}
+
+/// Reports changes to any file in `dir` as an `EV_IO` on a `.Watch` block. Returns the directory
+/// handle, or 0.
+fn Io.watch(mut io: Io, dir: str) -> u64 needs { Win } {
+    let wide = std.sys.utf8_to_utf16_nul(dir)
+    // FILE_LIST_DIRECTORY, share everything, OPEN_EXISTING, BACKUP_SEMANTICS | OVERLAPPED
+    let h = Win.create_file(wide.view_of(), 1, 7, .None, 3, 0x4200_0000, 0)
+    if !win_valid(h) { return 0 }
+    if !io.attach(h) { win_close(h); return 0 }
+    let .Some(block) = io.take_block(.Watch) else { win_close(h); return 0 }
+    if !io.rewatch(h, block) { win_close(h); return 0 }
+    h
+}
+
+fn Io.rewatch(io: Io, h: u64, block: u32) -> bool needs { Win } {
+    let at = io.at(block)
+    let zero: [u64; 4] = [0; 4]
+    Win.put_words(win_ptr(at), zero[..], 32)
+    let got: u32 = 0
+    // FILE_NOTIFY_CHANGE_FILE_NAME | SIZE | LAST_WRITE
+    Win.watch_dir(h, win_ptr(at + BLOCK_DATA), 4096, 0, 0x19, mut got, win_ptr(at), .None) != 0
+}

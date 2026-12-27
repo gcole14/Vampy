@@ -1,0 +1,317 @@
+/// Raw libghostty-vt entry points. Everything here is private to the package; `Terminal`,
+/// `Screen`, `Keyboard`, `Mouse` and `Find` are the safe surface.
+namespace ghostty
+
+/// An opaque libghostty handle (`GhosttyTerminal`, `GhosttyRenderState`, ...). Never NULL.
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv raw: u64 }
+
+/// A borrowed address passed as `const void *`: a callback, or a pointer libghostty gave us.
+@derive(Copy)
+@repr(transparent)
+priv struct Addr { priv raw: u64 }
+
+priv fn addr_of_raw(raw: u64) -> Option<Addr> {
+    if raw == 0 { .None } else { .Some(Addr { raw }) }
+}
+
+/// `GhosttyString`: borrowed bytes, not NUL-terminated.
+@derive(Copy)
+@repr(C)
+priv struct CString { ptr: u64 = 0, len: u64 = 0 }
+
+/// `GhosttyBuffer`: caller-owned output space.
+@derive(Copy)
+@repr(C)
+priv struct CBuffer { ptr: u64, cap: u64, len: u64 = 0 }
+
+/// `GhosttyColorRgb`.
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+@derive(Copy)
+@repr(C)
+priv struct CPalette { colors: [Rgb; 256] }
+
+/// `GhosttyGridRef`: a cell address, valid only until the terminal next changes.
+@derive(Copy)
+@repr(C)
+priv struct GridRef { node: u64 = 0, x: u16 = 0, y: u16 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct CSelection { start: GridRef, end: GridRef, rectangle: bool = false }
+
+@derive(Copy)
+@repr(C)
+priv struct CPoint { tag: i32, gap: u32 = 0, x: u16, y: u32, pad: u64 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct CCoordinate { x: u16 = 0, y: u32 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct CScroll { tag: i32, value: i64, pad: u64 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct CScrollbar { total: u64 = 0, offset: u64 = 0, len: u64 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct CMode { mode: u16, value: bool = false }
+
+@derive(Copy)
+@repr(C)
+priv struct CSizeReport { rows: u16, cols: u16, cell_w: u32, cell_h: u32 }
+
+@derive(Copy)
+@repr(C)
+priv struct CCursor {
+    size: u64 = 24
+    has_viewport: bool = false
+    x: u16 = 0
+    y: u16 = 0
+    wide_tail: bool = false
+    visible: bool = false
+    blinking: bool = false
+    password: bool = false
+    style: i32 = 1
+}
+
+@derive(Copy)
+@repr(C)
+priv struct CColors {
+    size: u64
+    background: Rgb
+    foreground: Rgb
+    cursor: Rgb
+    cursor_has_value: bool
+    palette: [Rgb; 256]
+}
+
+@derive(Copy)
+@repr(C)
+priv struct CRowSelection { size: u64 = 16, start_x: u16 = 0, end_x: u16 = 0 }
+
+/// `GhosttyStyleColor`: tag 0 none, 1 palette (index in `r`), 2 RGB.
+@derive(Copy)
+@repr(C)
+priv struct CStyleColor { tag: u8, r: u8, g: u8, b: u8 }
+
+@derive(Copy)
+@repr(C)
+priv struct CStyle {
+    fg: CStyleColor
+    bg: CStyleColor
+    underline: CStyleColor
+    flags: u16
+    reserved: u16
+}
+
+@derive(Copy)
+@repr(C)
+priv struct CWin32Key { vk: u16, scan: u16, extended: bool, has_char: bool, ch: u16 }
+
+@derive(Copy)
+@repr(C)
+priv struct CMouseSize {
+    size: u64 = 40
+    screen_w: u32
+    screen_h: u32
+    cell_w: u32
+    cell_h: u32
+    pad_t: u32 = 0
+    pad_b: u32 = 0
+    pad_r: u32 = 0
+    pad_l: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+priv struct CPosition { x: f64, y: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct CGeometry { columns: u32, cell_w: u32, pad_left: u32, screen_h: u32 }
+
+@derive(Copy)
+@repr(C)
+priv struct CSelectionBuffer { ptr: u64, cap: u64, len: u64 = 0 }
+
+@derive(Copy)
+@repr(C)
+priv struct CNotification { title: CString, body: CString }
+
+@derive(Copy)
+@repr(C)
+priv struct CProgress { state: i32, progress: i8 }
+
+@derive(Copy)
+@repr(C)
+priv struct CClipboardContent { mime: CString, data: CString }
+
+@derive(Copy)
+@repr(C)
+priv struct CClipboardWrite {
+    location: i32
+    contents: u64
+    contents_len: u64
+    name: CString
+    granted: bool
+    can_remember: bool
+    ctx: u64
+    reply: u64
+}
+
+/// Signature tag for a callback pointer; libghostty takes them as `const void *`.
+@derive(Copy)
+@repr(C, nopad)
+pub struct Callback { priv tag: u8 }
+
+/// The libghostty-vt C ABI. Wire it once at the program root: `provide { ghostty.Lib }`.
+pub extern service Lib {
+    // Terminal
+    priv fn terminal_new(alloc: Option<Addr>, mut out: u64, cols: u16, rows: u16) -> i32 = "ghostty_terminal_new"
+    priv fn terminal_free(t: Handle) = "ghostty_terminal_free"
+    priv fn terminal_reset(t: Handle) = "ghostty_terminal_reset"
+    priv fn terminal_resize(t: Handle, cols: u16, rows: u16, cw: u32, ch: u32) -> i32 = "ghostty_terminal_resize"
+    priv fn vt_write(t: Handle, data: [u8]) = "ghostty_terminal_vt_write"
+    priv fn scroll(t: Handle, move how: CScroll) -> i32 = "ghostty_terminal_scroll_viewport"
+    priv fn grid_ref(t: Handle, move p: CPoint, mut out: GridRef) -> i32 = "ghostty_terminal_grid_ref"
+    priv fn point_from_ref(t: Handle, r: GridRef, tag: i32, mut out: CCoordinate) -> i32 = "ghostty_terminal_point_from_grid_ref"
+    priv fn set_ptr(t: Handle, opt: i32, value: Option<Addr>) -> i32 = "ghostty_terminal_set"
+    priv fn set_rgb(t: Handle, opt: i32, value: Rgb) -> i32 = "ghostty_terminal_set"
+    priv fn set_palette(t: Handle, opt: i32, value: CPalette) -> i32 = "ghostty_terminal_set"
+    priv fn set_i32(t: Handle, opt: i32, @ptr value: [i32]) -> i32 = "ghostty_terminal_set"
+    priv fn set_u64(t: Handle, opt: i32, @ptr value: [u64]) -> i32 = "ghostty_terminal_set"
+    priv fn set_u8(t: Handle, opt: i32, @ptr value: [u8]) -> i32 = "ghostty_terminal_set"
+    priv fn set_mode(t: Handle, opt: i32, value: CMode) -> i32 = "ghostty_terminal_set"
+    priv fn set_selection(t: Handle, opt: i32, value: Option<CSelection>) -> i32 = "ghostty_terminal_set"
+    priv fn get_u8(t: Handle, data: i32, mut out: u8) -> i32 = "ghostty_terminal_get"
+    priv fn get_i32(t: Handle, data: i32, mut out: i32) -> i32 = "ghostty_terminal_get"
+    priv fn get_string(t: Handle, data: i32, mut out: CString) -> i32 = "ghostty_terminal_get"
+    priv fn get_scrollbar(t: Handle, data: i32, mut out: CScrollbar) -> i32 = "ghostty_terminal_get"
+    priv fn get_mode(t: Handle, data: i32, mut out: CMode) -> i32 = "ghostty_terminal_get"
+    priv fn get_selection(t: Handle, data: i32, mut out: CSelection) -> i32 = "ghostty_terminal_get"
+    priv fn select_all(t: Handle, mut out: CSelection) -> i32 = "ghostty_terminal_select_all"
+    priv fn grid_ref_uri(r: GridRef, @ptr mut buf: [u8], len: u64, mut written: u64) -> i32 = "ghostty_grid_ref_hyperlink_uri"
+
+    // Render state
+    priv fn state_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_render_state_new"
+    priv fn state_free(s: Handle) = "ghostty_render_state_free"
+    priv fn state_update(s: Handle, t: Handle) -> i32 = "ghostty_render_state_update"
+    priv fn state_clean(s: Handle) -> i32 = "ghostty_render_state_clean"
+    priv fn state_u16(s: Handle, data: i32, mut out: u16) -> i32 = "ghostty_render_state_get"
+    priv fn state_i32(s: Handle, data: i32, mut out: i32) -> i32 = "ghostty_render_state_get"
+    priv fn state_u64(s: Handle, data: i32, mut out: u64) -> i32 = "ghostty_render_state_get"
+    priv fn state_cursor(s: Handle, data: i32, mut out: CCursor) -> i32 = "ghostty_render_state_get"
+    priv fn state_colors(s: Handle, data: i32, mut out: CColors) -> i32 = "ghostty_render_state_get"
+    priv fn rows_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_render_state_row_iterator_new"
+    priv fn rows_free(it: Handle) = "ghostty_render_state_row_iterator_free"
+    priv fn rows_next(it: Handle) -> bool = "ghostty_render_state_row_iterator_next"
+    priv fn row_u8(it: Handle, data: i32, mut out: u8) -> i32 = "ghostty_render_state_row_get"
+    priv fn row_u64(it: Handle, data: i32, mut out: u64) -> i32 = "ghostty_render_state_row_get"
+    priv fn row_selection(it: Handle, data: i32, mut out: CRowSelection) -> i32 = "ghostty_render_state_row_get"
+    priv fn cells_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_render_state_row_cells_new"
+    priv fn cells_free(c: Handle) = "ghostty_render_state_row_cells_free"
+    priv fn cells_next(c: Handle) -> bool = "ghostty_render_state_row_cells_next"
+    priv fn cells_u64(c: Handle, data: i32, mut out: u64) -> i32 = "ghostty_render_state_row_cells_get"
+    priv fn cells_u32(c: Handle, data: i32, mut out: u32) -> i32 = "ghostty_render_state_row_cells_get"
+    priv fn cells_rgb(c: Handle, data: i32, mut out: Rgb) -> i32 = "ghostty_render_state_row_cells_get"
+    priv fn cells_style(c: Handle, data: i32, mut out: CStyle) -> i32 = "ghostty_render_state_row_cells_get"
+    priv fn cells_utf8(c: Handle, data: i32, mut out: CBuffer) -> i32 = "ghostty_render_state_row_cells_get"
+    priv fn cell_u32(cell: u64, data: i32, mut out: u32) -> i32 = "ghostty_cell_get"
+    priv fn cell_i32(cell: u64, data: i32, mut out: i32) -> i32 = "ghostty_cell_get"
+    priv fn cell_u16(cell: u64, data: i32, mut out: u16) -> i32 = "ghostty_cell_get"
+    priv fn cell_u8(cell: u64, data: i32, mut out: u8) -> i32 = "ghostty_cell_get"
+
+    // Selection gestures and formatting
+    priv fn gesture_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_selection_gesture_new"
+    priv fn gesture_free(g: Handle, t: Handle) = "ghostty_selection_gesture_free"
+    priv fn gesture_reset(g: Handle, t: Handle) = "ghostty_selection_gesture_reset"
+    priv fn gesture_i32(g: Handle, t: Handle, data: i32, mut out: i32) -> i32 = "ghostty_selection_gesture_get"
+    priv fn gesture_event(g: Handle, t: Handle, ev: Handle, mut out: CSelection) -> i32 = "ghostty_selection_gesture_event"
+    priv fn gesture_event_new(alloc: Option<Addr>, mut out: u64, kind: i32) -> i32 = "ghostty_selection_gesture_event_new"
+    priv fn gesture_event_free(ev: Handle) = "ghostty_selection_gesture_event_free"
+    priv fn gesture_set_ref(ev: Handle, opt: i32, v: Option<GridRef>) -> i32 = "ghostty_selection_gesture_event_set"
+    priv fn gesture_set_pos(ev: Handle, opt: i32, v: CPosition) -> i32 = "ghostty_selection_gesture_event_set"
+    priv fn gesture_set_f64(ev: Handle, opt: i32, @ptr v: [f64]) -> i32 = "ghostty_selection_gesture_event_set"
+    priv fn gesture_set_u64(ev: Handle, opt: i32, @ptr v: [u64]) -> i32 = "ghostty_selection_gesture_event_set"
+    priv fn gesture_set_u8(ev: Handle, opt: i32, @ptr v: [u8]) -> i32 = "ghostty_selection_gesture_event_set"
+    priv fn gesture_set_geo(ev: Handle, opt: i32, v: CGeometry) -> i32 = "ghostty_selection_gesture_event_set"
+    priv fn gesture_set_coord(ev: Handle, opt: i32, v: CCoordinate) -> i32 = "ghostty_selection_gesture_event_set"
+    priv fn formatter_new(alloc: Option<Addr>, mut out: u64, t: Handle) -> i32 = "ghostty_formatter_terminal_new"
+    priv fn formatter_set_u8(f: Handle, opt: i32, @ptr v: [u8]) -> i32 = "ghostty_formatter_set"
+    priv fn formatter_set_sel(f: Handle, opt: i32, v: CSelection) -> i32 = "ghostty_formatter_set"
+    priv fn formatter_buf(f: Handle, @ptr mut buf: Option<[u8]>, len: u64, mut written: u64) -> i32 = "ghostty_formatter_format_buf"
+    priv fn formatter_free(f: Handle) = "ghostty_formatter_free"
+
+    // Input
+    priv fn key_encoder_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_key_encoder_new"
+    priv fn key_encoder_free(e: Handle) = "ghostty_key_encoder_free"
+    priv fn key_encoder_sync(e: Handle, t: Handle) -> i32 = "ghostty_key_encoder_set_from_terminal"
+    priv fn key_encoder_set(e: Handle, opt: i32, @ptr v: [u8]) -> i32 = "ghostty_key_encoder_set"
+    priv fn key_encode(e: Handle, ev: Handle, mut out: [u8], mut written: u64) -> i32 = "ghostty_key_encoder_encode"
+    priv fn key_event_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_key_event_new"
+    priv fn key_event_free(ev: Handle) = "ghostty_key_event_free"
+    priv fn key_set_action(ev: Handle, action: i32) -> i32 = "ghostty_key_event_set_action"
+    priv fn key_set_key(ev: Handle, key: i32) -> i32 = "ghostty_key_event_set_key"
+    priv fn key_set_mods(ev: Handle, mods: u16) -> i32 = "ghostty_key_event_set_mods"
+    priv fn key_set_consumed(ev: Handle, mods: u16) -> i32 = "ghostty_key_event_set_consumed_mods"
+    priv fn key_set_utf8(ev: Handle, move text: CString) -> i32 = "ghostty_key_event_set_utf8"
+    priv fn key_set_unshifted(ev: Handle, cp: u32) -> i32 = "ghostty_key_event_set_unshifted_codepoint"
+    priv fn key_set_win32(ev: Handle, move w: CWin32Key) -> i32 = "ghostty_key_event_set_win32"
+    priv fn mouse_encoder_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_mouse_encoder_new"
+    priv fn mouse_encoder_free(e: Handle) = "ghostty_mouse_encoder_free"
+    priv fn mouse_encoder_sync(e: Handle, t: Handle) -> i32 = "ghostty_mouse_encoder_set_from_terminal"
+    priv fn mouse_encoder_size(e: Handle, opt: i32, v: CMouseSize) -> i32 = "ghostty_mouse_encoder_set"
+    priv fn mouse_encoder_flag(e: Handle, opt: i32, @ptr v: [u8]) -> i32 = "ghostty_mouse_encoder_set"
+    priv fn mouse_encode(e: Handle, ev: Handle, mut out: [u8], mut written: u64) -> i32 = "ghostty_mouse_encoder_encode"
+    priv fn mouse_event_new(alloc: Option<Addr>, mut out: u64) -> i32 = "ghostty_mouse_event_new"
+    priv fn mouse_event_free(ev: Handle) = "ghostty_mouse_event_free"
+    priv fn mouse_set_action(ev: Handle, action: i32) -> i32 = "ghostty_mouse_event_set_action"
+    priv fn mouse_set_button(ev: Handle, button: i32) -> i32 = "ghostty_mouse_event_set_button"
+    priv fn mouse_clear_button(ev: Handle) -> i32 = "ghostty_mouse_event_clear_button"
+    priv fn mouse_set_mods(ev: Handle, mods: u16) -> i32 = "ghostty_mouse_event_set_mods"
+    /// `GhosttyMousePosition` is two `f32`s by value, which Win64 passes in one integer register.
+    priv fn mouse_set_position(ev: Handle, xy: u64) -> i32 = "ghostty_mouse_event_set_position"
+    priv fn paste_is_safe(data: [u8]) -> bool = "ghostty_paste_is_safe"
+    priv fn paste_encode(mut data: [u8], bracketed: bool, @ptr mut out: [u8], cap: u64, mut written: u64) -> i32 = "ghostty_paste_encode"
+    priv fn focus_encode(event: i32, mut out: [u8], mut written: u64) -> i32 = "ghostty_focus_encode"
+
+    /// Native scratch memory, for the few structs that hold a pointer to caller-owned bytes.
+    priv fn alloc(a: Option<Addr>, len: u64) -> Option<Addr> = "ghostty_alloc"
+    priv fn dealloc(a: Option<Addr>, p: Option<Addr>, len: u64) = "ghostty_free"
+    priv fn copy_out(to: Option<Addr>, @ptr from: [u8], len: u64) = "RtlMoveMemory"
+
+    /// Copies borrowed C memory into a Blood buffer.
+    priv fn copy_bytes(@ptr mut into: [u8], from: Option<Addr>, len: u64) = "RtlMoveMemory"
+    priv fn copy_selections(@ptr mut into: [CSelection], from: Option<Addr>, len: u64) = "RtlMoveMemory"
+    priv fn copy_contents(mut into: CClipboardContent, from: Option<Addr>, len: u64) = "RtlMoveMemory"
+
+    // Search
+    priv fn search_new(alloc: Option<Addr>, mut out: u64, t: Handle) -> i32 = "ghostty_search_new"
+    priv fn search_free(s: Handle) = "ghostty_search_free"
+    priv fn search_run(s: Handle) -> i32 = "ghostty_search_run"
+    priv fn search_feed(s: Handle) -> i32 = "ghostty_search_feed"
+    priv fn search_next(s: Handle) -> i32 = "ghostty_search_select_next"
+    priv fn search_prev(s: Handle) -> i32 = "ghostty_search_select_prev"
+    priv fn search_needle(s: Handle, opt: i32, v: Option<CString>) -> i32 = "ghostty_search_set"
+    priv fn search_u64(s: Handle, data: i32, mut out: u64) -> i32 = "ghostty_search_get"
+    priv fn search_selection(s: Handle, data: i32, mut out: CSelection) -> i32 = "ghostty_search_get"
+    priv fn search_matches(s: Handle, data: i32, mut out: CSelectionBuffer) -> i32 = "ghostty_search_get"
+
+    // Callbacks defined in `effects.blood`
+    @c_symbol("vampy_vt_write_pty") priv fn write_pty_sym() -> std.ffi.CFn<Callback>
+    @c_symbol("vampy_vt_bell") priv fn bell_sym() -> std.ffi.CFn<Callback>
+    @c_symbol("vampy_vt_title") priv fn title_sym() -> std.ffi.CFn<Callback>
+    @c_symbol("vampy_vt_pwd") priv fn pwd_sym() -> std.ffi.CFn<Callback>
+    @c_symbol("vampy_vt_clipboard") priv fn clipboard_sym() -> std.ffi.CFn<Callback>
+    @c_symbol("vampy_vt_notify") priv fn notify_sym() -> std.ffi.CFn<Callback>
+    @c_symbol("vampy_vt_progress") priv fn progress_sym() -> std.ffi.CFn<Callback>
+    @c_symbol("vampy_vt_hold") priv fn hold_sym() -> std.ffi.CFn<Callback>
+}

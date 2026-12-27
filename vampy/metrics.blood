@@ -1,0 +1,120 @@
+/// Fonts and the cell size.
+namespace vampy
+
+priv const FACE: u8 = 16
+
+struct Metrics {
+    /// Device pixels per point.
+    scale: f32 = 1.0
+    cell_w: i32 = 8
+    cell_h: i32 = 18
+    /// Font size in points after fitting the cell to whole pixels.
+    size: f32 = 14.0
+    /// How far a glyph's advance is from the cell width, in device pixels, for each of `faces`. A
+    /// bold that the system fakes is wider than the regular.
+    drift: [f32; 4] = [0.0; 4]
+    /// Longest run drawn in one piece, so that no glyph is more than a quarter pixel off its cell.
+    chunk: [u64; 4] = [16; 4]
+    /// Line thickness for box drawing and underlines.
+    thick: i32 = 1
+    pad: i32 = 12
+    /// Baseline from the cell top.
+    base: i32 = 14
+    /// Text box inside a cell: top offset and height. Placed so the baseline falls on a pixel.
+    text_y: f32 = 0.0
+    text_h: f32 = 18.0
+    /// Regular, bold, italic, bold italic.
+    faces: [u8; 4] = [16, 17, 18, 19]
+    /// Advance of the window's own labels, in points.
+    label_adv: f32 = 7.0
+    art: Vec<Vec<Block>> = []
+}
+
+/// Size of tab titles and panels, in points.
+const LABEL: f32 = 12.5
+
+priv fn bind(mut sh: ui.Window, face: u8, names: [str], weight: u8) -> bool needs { ui.WindowHost } {
+    for n in names { if n.len() > 0 && sh.font(face, n, weight) { return true } }
+    false
+}
+
+struct Fonts {
+    /// Regular, bold, italic, bold italic.
+    faces: [u8; 4]
+    /// False if the configured family is not installed and another one stands in for it.
+    found: bool
+}
+
+/// Loads the configured family, or OpenMono from the `fonts` folder beside the program. Cascadia
+/// Mono and Consolas cover a copy of Vampy that has lost that folder.
+fn load_fonts(mut sh: ui.Window, family: str, home: str) -> Fonts needs { ui.WindowHost } {
+    if family.len() > 0 && sh.font(FACE, family, 0) { return Fonts { faces: styles(mut sh, family), found: true } }
+    let found = family.len() == 0 || std.text.lower(family).starts_with("openmono")
+    let own = "${home}\\fonts\\OpenMonoNerd"
+    if sh.font(FACE, "${own}-Regular.ttf", 0) {
+        let bold = sh.font(FACE + 1, "${own}-Bold.ttf", 3)
+        let italic = sh.font(FACE + 2, "${own}-Italic.ttf", 0)
+        let both = sh.font(FACE + 3, "${own}-BoldItalic.ttf", 3)
+        return Fonts { faces: pick(bold, italic, both), found }
+    }
+    for f in ["Cascadia Mono", "Consolas"] {
+        if sh.font(FACE, f, 0) { return Fonts { faces: styles(mut sh, f), found } }
+    }
+    Fonts { faces: [ui.FACE_MONO; 4], found }
+}
+
+/// The other three styles of an installed family.
+priv fn styles(mut sh: ui.Window, base: str) -> [u8; 4] needs { ui.WindowHost } {
+    let bold = sh.font(FACE + 1, base, 3)
+    let flat = std.text.replace(base, " ", "-")
+    let tight = std.text.replace(base, " ", "")
+    let italic = bind(mut sh, FACE + 2, ["${flat}-Italic", "${tight}-Italic", "${base} Italic"], 0)
+    let both = bind(mut sh, FACE + 3, ["${flat}-Bold-Italic", "${tight}-BoldItalic", "${flat}-BoldItalic", "${base} Bold Italic"], 0)
+    pick(bold, italic, both)
+}
+
+/// Stands the nearest loaded style in for a missing one.
+priv fn pick(bold: bool, italic: bool, both: bool) -> [u8; 4] {
+    let b: u8 = if bold { FACE + 1 } else { FACE }
+    let i: u8 = if italic { FACE + 2 } else { FACE }
+    [FACE, b, i, if both { FACE + 3 } else { b }]
+}
+
+priv fn advance(sh: ui.Window, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    sh.measure_text("MMMMMMMMMMMMMMMMMMMM", size, face, "") / 20.0
+}
+
+/// Fits the cell to whole device pixels: the width by nudging the font size a few percent, the
+/// height as `line-height` times the font size. The host rounds sizes to a sixteenth of a point and
+/// then a quarter of a pixel, so a small error is left over.
+fn measure(sh: ui.Window, conf: Config, zoom: f32, scale: f32, faces: [u8; 4]) -> Metrics needs { ui.WindowHost } {
+    let want = std.f32.clamp(conf.font_size + zoom, 6.0, 72.0)
+    let face = faces[0]
+    let per_pt = std.f32.max(advance(sh, 64.0, face) / 64.0, 0.2)
+    let cell_w = std.num.max<i32>(4, std.f32.round(want * per_pt * scale).to_i32())
+    let size = std.f32.max(std.f32.round(cell_w.to_f32() / (per_pt * scale) * 16.0) / 16.0, 6.0)
+    let drift: [f32; 4] = [0.0; 4]
+    let chunk: [u64; 4] = [400; 4]
+    for i in 0..4 {
+        let off = std.f32.round(size * scale * 4.0) / 4.0 * advance(sh, 64.0, faces[i]) / 64.0 - cell_w.to_f32()
+        drift[i] = off
+        if off.abs() >= 0.0005 { chunk[i] = std.f32.clamp(0.5 / off.abs() + 1.0, 4.0, 400.0).to_u64() }
+    }
+    let ascent = size * 0.95
+    let descent = size * 0.25
+    if sh.font_metrics(size, face) is .Some(fm) && fm.valid() { ascent = fm.ascent; descent = fm.descent }
+    let cell_h = std.num.max<i32>(6, std.f32.round(size * scale * conf.line_height).to_i32())
+    // Matches the host, which centres the line box in the rectangle it is given.
+    let exact = (cell_h.to_f32() + (ascent - descent) * scale) / 2.0
+    let base = std.f32.round(exact).to_i32()
+    // The host wraps text in boxes much taller than one line, so keep the box close to it.
+    let text_h = std.f32.min(cell_h.to_f32(), size * scale * 2.0)
+    let thick = std.num.max<i32>(1, std.f32.round(size * scale / 14.0).to_i32())
+    Metrics {
+        scale, cell_w, cell_h, size, faces, thick, base, text_h, drift, chunk
+        text_y: (cell_h.to_f32() - text_h) / 2.0 + base.to_f32() - exact
+        pad: std.f32.round(conf.padding * scale).to_i32()
+        label_adv: advance(sh, LABEL, face)
+        art: build_glyphs(cell_w, cell_h, thick)
+    }
+}

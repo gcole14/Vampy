@@ -1,0 +1,189 @@
+/// `vampy.conf`: `key = value` lines, as in Ghostty. Unknown keys and bad values are reported and
+/// skipped, never fatal.
+namespace vampy
+
+struct Config {
+    font_family: str = ""
+    font_size: f32 = 15.0
+    line_height: f32 = 1.25
+    padding: f32 = 12.0
+    cols: u16 = 110
+    rows: u16 = 30
+    colors: ghostty.Colors
+    selection: Option<ghostty.Rgb> = .None
+    accent: ghostty.Rgb
+    cursor: ghostty.CursorShape = .Bar
+    cursor_blink: bool = false
+    scrollback: u64 = 33_554_432
+    command: str = ""
+    directory: str = ""
+    shell_integration: bool = true
+    copy_on_select: bool = false
+    confirm_paste: bool = true
+    binds: Vec<Bind> = []
+    /// Problems found while parsing, ready to show.
+    problems: Vec<str> = []
+}
+
+priv fn rgb(hex: u32) -> ghostty.Rgb {
+    ghostty.Rgb { r: ((hex >> 16) & 0xFF).to_u8(), g: ((hex >> 8) & 0xFF).to_u8(), b: (hex & 0xFF).to_u8() }
+}
+
+/// Blood's site palette: near-black ground, paper-white ink, one red. The other hues are muted so
+/// that red stays the loudest thing on screen.
+fn default_config() -> Config {
+    let ansi: [ghostty.Rgb; 16] = [
+        rgb(0x1C1C1C), rgb(0xE8324C), rgb(0x93B07F), rgb(0xE3CF98), rgb(0x86A5C9), rgb(0xBF8FB4), rgb(0x86B8B5), rgb(0xCFCFCF),
+        rgb(0x737373), rgb(0xFF5A70), rgb(0xB0CC9C), rgb(0xF4E6B8), rgb(0xA9C3E2), rgb(0xDBB0D0), rgb(0xA9D5D2), rgb(0xF2F2F2),
+    ]
+    Config {
+        colors: ghostty.Colors { foreground: rgb(0xE6E6E6), background: rgb(0x0A0A0A), cursor: .Some(rgb(0xDC1F3A)), ansi }
+        accent: rgb(0xDC1F3A)
+        binds: default_binds()
+    }
+}
+
+fn parse_color(text: str) -> Option<ghostty.Rgb> {
+    let s = if text.starts_with("#") { text[1..].clone() } else { text.clone() }
+    if s.len() != 6 { return .None }
+    let v: u32 = 0
+    for c in scalars(s) {
+        let d: u32 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return .None }
+        v = v * 16 + d
+    }
+    .Some(rgb(v))
+}
+
+priv fn parse_number(text: str, low: f32, high: f32) -> Option<f32> {
+    let v = std.num.parse_f32(text) ?? std.f32.NAN
+    if v >= low && v <= high { .Some(v) } else { .None }
+}
+
+priv fn parse_flag(text: str) -> Option<bool> {
+    match text { "true" => .Some(true), "false" => .Some(false), _ => .None }
+}
+
+fn parse_config(text: str) -> Config {
+    let c = default_config()
+    let n: u64 = 0
+    for raw in std.text.lines(text) {
+        n += 1
+        let line = std.text.trim(raw).clone()
+        if line.len() == 0 || line.starts_with("#") { continue }
+        let cut = line.find("=") ?? 0
+        if cut == 0 { c.problems.push("line ${n}: expected key = value"); continue }
+        let key = std.text.trim(line[..cut]).clone()
+        let value = std.text.trim(line[cut + 1..]).clone()
+        if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") { value = value[1..value.len() - 1].clone() }
+        match c.set(key, value) {
+            .Ok => {}
+            .Unknown => c.problems.push("line ${n}: unknown setting ${key}"),
+            .Bad => c.problems.push("line ${n}: bad value for ${key}"),
+        }
+    }
+    c
+}
+
+@derive(Copy, Eq)
+priv enum SetResult { Ok, Unknown, Bad }
+
+priv fn Config.set(mut c: Config, key: str, value: str) -> SetResult {
+    match key {
+        "font-family" => { c.font_family = value.clone(); .Ok }
+        "font-size" => match parse_number(value, 6.0, 72.0) { .Some(v) => { c.font_size = v; .Ok }, .None => .Bad },
+        "line-height" => match parse_number(value, 0.8, 3.0) { .Some(v) => { c.line_height = v; .Ok }, .None => .Bad },
+        "window-padding" => match parse_number(value, 0.0, 100.0) { .Some(v) => { c.padding = v; .Ok }, .None => .Bad },
+        "window-width" => match parse_number(value, 20.0, 1000.0) { .Some(v) => { c.cols = v.to_u16(); .Ok }, .None => .Bad },
+        "window-height" => match parse_number(value, 4.0, 1000.0) { .Some(v) => { c.rows = v.to_u16(); .Ok }, .None => .Bad },
+        "foreground" => match parse_color(value) { .Some(v) => { c.colors.foreground = v; .Ok }, .None => .Bad },
+        "background" => match parse_color(value) { .Some(v) => { c.colors.background = v; .Ok }, .None => .Bad },
+        "cursor-color" => match parse_color(value) { .Some(v) => { c.colors.cursor = .Some(v); .Ok }, .None => .Bad },
+        "selection-background" => match parse_color(value) { .Some(v) => { c.selection = .Some(v); .Ok }, .None => .Bad },
+        "accent-color" => match parse_color(value) { .Some(v) => { c.accent = v; .Ok }, .None => .Bad },
+        "palette" => c.set_palette(value),
+        "cursor-style" => {
+            c.cursor = match value { "bar" => .Bar, "block" => .Block, "underline" => .Underline, _ => { return .Bad } }
+            .Ok
+        }
+        "cursor-style-blink" => match parse_flag(value) { .Some(v) => { c.cursor_blink = v; .Ok }, .None => .Bad },
+        "scrollback-limit" => match parse_number(value, 0.0, 4_000_000_000.0) { .Some(v) => { c.scrollback = v.to_u64(); .Ok }, .None => .Bad },
+        "command" => { c.command = value.clone(); .Ok }
+        "working-directory" => { c.directory = value.clone(); .Ok }
+        "shell-integration" => match parse_flag(value) { .Some(v) => { c.shell_integration = v; .Ok }, .None => .Bad },
+        "copy-on-select" => match parse_flag(value) { .Some(v) => { c.copy_on_select = v; .Ok }, .None => .Bad },
+        "clipboard-paste-protection" => match parse_flag(value) { .Some(v) => { c.confirm_paste = v; .Ok }, .None => .Bad },
+        "keybind" => c.set_bind(value),
+        _ => .Unknown,
+    }
+}
+
+/// `palette = 1=#dc1f3a`
+priv fn Config.set_palette(mut c: Config, value: str) -> SetResult {
+    let cut = value.find("=") ?? 0
+    if cut == 0 { return .Bad }
+    let i = std.text.parse_u64(std.text.trim(value[..cut])) ?? 99
+    if i > 15 { return .Bad }
+    let .Some(color) = parse_color(std.text.trim(value[cut + 1..])) else { return .Bad }
+    c.colors.ansi[i] = color
+    .Ok
+}
+
+/// `keybind = ctrl+shift+d=split_right`, or `=none` to give the key back to the program.
+priv fn Config.set_bind(mut c: Config, value: str) -> SetResult {
+    let cut = std.text.rfind(value, "=") ?? 0
+    if cut == 0 { return .Bad }
+    let .Some(chord) = parse_chord(value[..cut]) else { return .Bad }
+    let name = std.text.trim(value[cut + 1..]).clone()
+    let action = parse_action(name)
+    if action is .None && name != "none" { return .Bad }
+    c.binds.retain(|b| b.chord != chord)
+    // Newest first, so the palette shows the user's own shortcut.
+    if action is .Some(a) {
+        let all: Vec<Bind> = [Bind { chord, action: a }]
+        all.append_move(move c.binds)
+        c.binds = all
+    }
+    .Ok
+}
+
+/// Written the first time the config is opened.
+const CONFIG_TEMPLATE: str = """
+## vampy.conf. Remove a "# " to turn a line on. Saved changes apply at once.
+
+## Any installed monospaced font. Default: OpenMono, which comes with Vampy.
+# font-family = Cascadia Mono
+# font-size = 15
+# line-height = 1.25
+# window-padding = 12
+## Size of a new window, in cells.
+# window-width = 110
+# window-height = 30
+
+# foreground = #e6e6e6
+# background = #0a0a0a
+# accent-color = #dc1f3a
+# cursor-color = #dc1f3a
+# selection-background = #5a1420
+## ANSI colours 0 to 15.
+# palette = 1=#e8324c
+## bar, block or underline
+# cursor-style = bar
+# cursor-style-blink = false
+
+## Default: PowerShell 7, then Windows PowerShell, then cmd.
+# command = pwsh -NoLogo
+# working-directory = C:\\src
+## Lets new tabs open in the current directory and enables jumping between prompts.
+# shell-integration = true
+## Bytes per pane.
+# scrollback-limit = 33554432
+# copy-on-select = false
+# clipboard-paste-protection = true
+
+## Use =none to give a key back to the program. Command names are listed in README.md.
+# keybind = ctrl+shift+d=split_right
+# keybind = ctrl+v=none
+"""

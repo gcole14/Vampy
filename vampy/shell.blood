@@ -1,0 +1,96 @@
+/// Which shell to start, and the small hooks that let it report its directory and prompts.
+///
+/// Nothing is written to disk or to the user's profile. PowerShell gets an inline command, because
+/// script files are often blocked by execution policy, and cmd gets a `PROMPT` variable. Both emit
+/// OSC 9;9 (current directory) and OSC 133 (prompt start and end).
+namespace vampy
+
+/// Wraps whatever prompt the user's profile set up. The user's prompt runs first, so `$?` and
+/// `$LASTEXITCODE` still mean the last command. There are no double quotes in it, which keeps
+/// command-line quoting trivial.
+priv const POWERSHELL_HOOK: str = "& { $$o = $$function:prompt; $$function:global:prompt = { $$r = & $$o; $$e = [char]27; $$p = $$ExecutionContext.SessionState.Path.CurrentLocation; $$d = if ($$p.Provider.Name -eq 'FileSystem') { $$e + ']9;9;' + $$p.ProviderPath + $$e + '\\' }; $$e + ']133;A' + $$e + '\\' + $$d + ($$r -join '') + $$e + ']133;B' + $$e + '\\' }.GetNewClosure() }"
+
+fn default_shell() -> str needs { Win, std.sys.Env } {
+    for name in ["pwsh.exe", "powershell.exe"] {
+        if find_program(name) is .Some(_) { return "${name} -NoLogo" }
+    }
+    let spec = std.sys.Env.var_non_empty("ComSpec") ?? "cmd.exe"
+    "\"${spec}\""
+}
+
+fn program_stem(command: str) -> str {
+    let p = std.text.lower(first_word(command))
+    let cut = p.rfind("\\") ?? 0
+    let name = if cut > 0 { p[cut + 1..].clone() } else { p }
+    if name.ends_with(".exe") { name[..name.len() - 4].clone() } else { name }
+}
+
+/// Adds the hook for a known shell. A command that already says what to run is left alone.
+fn with_integration(command: str) -> str {
+    let stem = program_stem(command)
+    if stem != "pwsh" && stem != "powershell" { return command.clone() }
+    let lower = std.text.lower(command)
+    for flag in [" -c", " -f", " -e", " /c", " -noni"] { if lower.contains(flag) { return command.clone() } }
+    "${command} -NoExit -Command \"${POWERSHELL_HOOK}\""
+}
+
+/// The environment for a new shell: ours, plus what programs look for in a terminal.
+fn shell_env(command: str, integrate: bool) -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    let prompt = "$$P$$G"
+    for e in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_lossy(e.key.view_of())
+        // Set when Vampy was started from Windows Terminal; children would think they run in it.
+        if key == "WT_SESSION" || key == "WT_PROFILE_ID" { continue }
+        let value = std.text.from_utf8_lossy(e.value.view_of())
+        if std.text.lower(key) == "prompt" { prompt = value.clone() }
+        out.push((key, value))
+    }
+    out.push(("TERM", "xterm-256color"))
+    out.push(("COLORTERM", "truecolor"))
+    out.push(("TERM_PROGRAM", "vampy"))
+    out.push(("TERM_PROGRAM_VERSION", VERSION))
+    if integrate && program_stem(command) == "cmd" && !prompt.contains("]133;") {
+        out.push(("PROMPT", "$$e]133;A$$e\\$$e]9;9;$$P$$e\\${prompt}$$e]133;B$$e\\"))
+    }
+    out
+}
+
+const VERSION: str = "0.1.0"
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Turns a reported directory, either a plain path or a `file://` URL, into a Windows path.
+/// Returns "" for anything else, such as a path inside WSL.
+fn report_to_path(report: str) -> str {
+    let raw = std.text.trim(report).clone()
+    if raw.starts_with("\"") && raw.ends_with("\"") && raw.len() > 2 { raw = raw[1..raw.len() - 1].clone() }
+    if raw.starts_with("file://") {
+        let start = std.text.find_from(raw, "/", 7) ?? 0
+        if start == 0 { return "" }
+        let src = std.bytes.of_str(raw[start + 1..])
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < src.len() {
+            let b = src.get(i) ?? 0
+            if b == '%' && i + 2 < src.len() && hex_digit(src.get(i + 1) ?? 0) is .Some(h) && hex_digit(src.get(i + 2) ?? 0) is .Some(l) {
+                out.push_byte(h * 16 + l)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        raw = out.into_str_lossy()
+    }
+    let path = std.text.replace(raw, "/", "\\")
+    let b = std.bytes.of_str(path)
+    let first = b.get(0) ?? 0
+    let letter = first >= 'a' && first <= 'z' || first >= 'A' && first <= 'Z'
+    if letter && (b.get(1) ?? 0) == ':' && (b.get(2) ?? 0) == '\\' { path } else { "" }
+}

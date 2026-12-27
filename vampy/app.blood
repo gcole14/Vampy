@@ -1,0 +1,636 @@
+/// The window's state and everything that changes it. All of it lives on the UI thread.
+namespace vampy
+
+struct Tab {
+    tree: Tree
+    focus: u32
+    /// Show only the focused pane.
+    zoom: bool = false
+}
+
+/// A panel that takes over the keyboard.
+enum Overlay {
+    None
+    Palette { query: str, pick: u64 }
+    /// A paste that could run commands, waiting for a yes.
+    Confirm { text: str }
+}
+
+struct Finder {
+    pane: u32
+    query: str = ""
+    find: ghostty.Find
+    matches: Vec<ghostty.Match> = []
+    total: u64 = 0
+    index: Option<u64> = .None
+}
+
+/// What the held mouse button is doing.
+@derive(Copy)
+enum Drag {
+    None
+    Select { pane: u32 }
+    /// The program in the pane gets the events.
+    Report { pane: u32, button: ghostty.MouseButton }
+    Divide { line: Divider }
+    /// Dragging the scrollbar.
+    Scroll { pane: u32 }
+}
+
+@derive(Copy, Eq)
+enum Hover { None, Tab { i: u64 }, TabClose { i: u64 }, Plus }
+
+struct Toast { text: str, until_ns: u64 }
+
+struct App {
+    conf: Config
+    conf_path: str = ""
+    conf_dir: u64 = 0
+    io: Io
+    input: ghostty.Input
+    m: Metrics = Metrics {}
+    /// Font size changes made with the keyboard, in points.
+    zoom: f32 = 0.0
+    /// Window size in device pixels.
+    w: i32 = 0
+    h: i32 = 0
+    tabs: Vec<Tab> = []
+    active: u64 = 0
+    panes: Vec<Pane> = []
+    next_id: u32 = 1
+    /// Layout of the active tab.
+    placed: Vec<Placed> = []
+    dividers: Vec<Divider> = []
+    tab_areas: Vec<Area> = []
+    plus: Area = Area {}
+    focused: bool = true
+    overlay: Overlay = .None
+    finder: Option<Finder> = .None
+    toast: Option<Toast> = .None
+    hover: Hover = .None
+    drag: Drag = .None
+    /// Pointer in device pixels.
+    x: i32 = -1
+    y: i32 = -1
+    mods: u16 = 0
+    /// Web address under the pointer while Ctrl is held: pane, first cell, end cell.
+    link: Option<(u32, u64, u64)> = .None
+    preedit: str = ""
+    /// Scancodes whose press was a shortcut, so their release is not sent on.
+    eaten: Vec<i32> = []
+    home: str = ""
+    blink_on: bool = true
+    blink_ns: u64 = 0
+    beep_ns: u64 = 0
+    now: u64 = 0
+    /// Something on screen changed.
+    dirty: bool = true
+    /// Titlebar regions or the window title need to go to the host.
+    chrome_stale: bool = true
+    /// Requests the main loop carries out, because they need the window itself.
+    want_copy: Option<str> = .None
+    want_paste: bool = false
+    want_fullscreen: bool = false
+    /// The font size or scale changed, so cells must be measured again.
+    refit: bool = false
+    reload_fonts: bool = false
+    /// Read the config again at this time, or 0.
+    reload_ns: u64 = 0
+    /// Shell output arrived in this batch, so more is likely right behind it.
+    busy: bool = false
+    quit: bool = false
+}
+
+/// Title bar height in points.
+const BAR: f32 = 34.0
+/// Room Windows needs for its three caption buttons, in points.
+priv const CAPTION: f32 = 138.0
+priv const TAB_MAX: f32 = 220.0
+priv const TOAST_NS: u64 = 5_000_000_000
+priv const BLINK_NS: u64 = 530_000_000
+
+fn App.px(a: App, pt: f32) -> i32 { std.f32.round(pt * a.m.scale).to_i32() }
+
+fn App.find_pane(a: App, id: u32) -> Option<u64> { a.panes.find_index(|p| p.id == id) }
+
+fn App.focus_id(a: App) -> u32 { if a.active < a.tabs.len() { a.tabs[a.active].focus } else { 0 } }
+
+fn App.focus_index(a: App) -> Option<u64> { a.find_pane(a.focus_id()) }
+
+fn App.say(mut a: App, text: str) {
+    a.toast = .Some(Toast { text: text.clone(), until_ns: a.now + TOAST_NS })
+    a.dirty = true
+}
+
+// Layout
+
+/// Recomputes tab positions, pane rectangles and grid sizes.
+fn App.relayout(mut a: App) needs { ghostty.Lib } {
+    a.dirty = true
+    a.chrome_stale = true
+    a.placed.clear()
+    a.dividers.clear()
+    a.tab_areas.clear()
+    if a.active >= a.tabs.len() { return }
+    let bar = a.px(BAR)
+    let left = a.px(8.0)
+    let plus = a.px(36.0)
+    let room = std.num.max<i32>(a.w - left - plus - a.px(CAPTION) - a.px(24.0), 0)
+    let each = std.num.min<i32>(a.px(TAB_MAX), room / a.tabs.len().to_i32())
+    for i in 0..a.tabs.len() {
+        a.tab_areas.push(Area { x: left + i.to_i32() * each, y: 0, w: each, h: bar })
+    }
+    a.plus = Area { x: left + a.tabs.len().to_i32() * each, y: 0, w: plus, h: bar }
+
+    let body = Area { x: 0, y: bar, w: a.w, h: std.num.max<i32>(a.h - bar, 1) }
+    let gap = std.num.max<i32>(1, a.px(1.0))
+    let t = a.active
+    if a.tabs[t].zoom {
+        a.placed.push(Placed { pane: a.tabs[t].focus, area: body })
+    } else {
+        let placed: Vec<Placed> = []
+        let lines: Vec<Divider> = []
+        a.tabs[t].tree.place(body, gap, mut placed, mut lines)
+        a.placed = placed
+        a.dividers = lines
+    }
+    for p in a.placed.clone() {
+        if a.find_pane(p.pane) is .Some(i) { a.panes[i].fit(p.area, a.m) }
+    }
+}
+
+/// Tells shells about new sizes, once a resize has settled.
+fn App.tell_sizes(mut a: App) needs { Win } {
+    for i in 0..a.panes.len() { if a.panes[i].area.w > 0 { a.panes[i].tell_size() } }
+}
+
+// Tabs and panes
+
+/// Where a new shell starts: beside the focused one if its directory is known.
+fn App.next_dir(a: App) -> str needs { Win, ghostty.Lib } {
+    if a.focus_index() is .Some(i) && is_dir(a.panes[i].cwd) { return a.panes[i].cwd.clone() }
+    if is_dir(a.conf.directory) { a.conf.directory.clone() } else { a.home.clone() }
+}
+
+fn App.spawn(mut a: App, cwd: str, area: Area) -> Option<u32> needs { Win, ghostty.Lib, std.sys.Env } {
+    let id = a.next_id
+    a.next_id += 1
+    let cols = std.num.clamp<i32>((area.w - 2 * a.m.pad) / a.m.cell_w, 2, 2000).to_u16()
+    let rows = std.num.clamp<i32>((area.h - 2 * a.m.pad) / a.m.cell_h, 1, 1000).to_u16()
+    try {
+        a.panes.push(Pane.open(mut a.io, id, a.conf, cwd, cols, rows, a.now)?)
+        .Some(id)
+    } catch { _ => { a.say("could not create a terminal"); .None } }
+}
+
+fn App.new_tab(mut a: App, cwd: str) needs { Win, ghostty.Lib, std.sys.Env } {
+    let bar = a.px(BAR)
+    let .Some(id) = a.spawn(cwd, Area { x: 0, y: bar, w: a.w, h: a.h - bar }) else { return }
+    let at = if a.tabs.len() == 0 { 0 } else { a.active + 1 }
+    try { a.tabs.insert(at, Tab { tree: Tree.one(id), focus: id })? } catch { _ => { return } }
+    a.go_tab(at)
+}
+
+fn App.go_tab(mut a: App, i: u64) needs { ghostty.Lib, Win } {
+    if i >= a.tabs.len() { return }
+    let old = a.focus_id()
+    a.active = i
+    a.focus_moved(old)
+    a.relayout()
+}
+
+/// Bookkeeping after focus may have moved from pane `old`.
+fn App.focus_moved(mut a: App, old: u32) needs { ghostty.Lib, Win } {
+    let id = a.focus_id()
+    a.dirty = true
+    a.chrome_stale = true
+    a.link = .None
+    a.preedit = ""
+    if a.find_pane(id) is .Some(i) { a.panes[i].bell = false }
+    if id == old { return }
+    if a.focused {
+        a.report_focus(old, false)
+        a.report_focus(id, true)
+    }
+}
+
+fn App.report_focus(mut a: App, id: u32, gained: bool) needs { ghostty.Lib, Win } {
+    let .Some(i) = a.find_pane(id) else { return }
+    let out = std.bytes.Bytes.new()
+    a.panes[i].term.focus(gained, mut out)
+    a.panes[i].outbox.push_bytes(out.view_of())
+    a.panes[i].flush(mut a.io)
+}
+
+fn App.focus_pane(mut a: App, id: u32) needs { ghostty.Lib, Win } {
+    let old = a.focus_id()
+    if id == old || a.active >= a.tabs.len() { return }
+    a.tabs[a.active].focus = id
+    a.focus_moved(old)
+}
+
+fn App.split(mut a: App, across: bool) needs { Win, ghostty.Lib, std.sys.Env } {
+    let old = a.focus_id()
+    let .Some(i) = a.find_pane(old) else { return }
+    let area = a.panes[i].area
+    let half = if across { Area { w: area.w / 2, ..area } } else { Area { h: area.h / 2, ..area } }
+    if half.w < a.m.cell_w * 10 + 2 * a.m.pad || half.h < a.m.cell_h * 2 + 2 * a.m.pad { a.say("not enough room to split"); return }
+    let dir = a.next_dir()
+    let .Some(id) = a.spawn(dir, half) else { return }
+    let t = a.active
+    a.tabs[t].zoom = false
+    a.tabs[t].tree.split(old, id, across)
+    a.tabs[t].focus = id
+    a.focus_moved(old)
+    a.relayout()
+}
+
+/// Closes a pane, its tab if it was alone, and the app if that was the last tab.
+fn App.close_pane(mut a: App, id: u32) needs { Win, ghostty.Lib } {
+    let .Some(i) = a.find_pane(id) else { return }
+    if a.finder is .Some(f) && f.pane == id { a.end_find() }
+    match a.drag {
+        .Select { pane } | .Report { pane, .. } | .Scroll { pane } => { if pane == id { a.drag = .None } }
+        _ => a.drag = .None,
+    }
+    let old = a.focus_id()
+    let t = a.tabs.find_index(|t| t.tree.panes().contains(id)) ?? a.tabs.len()
+    if t < a.tabs.len() {
+        // Focus goes to whichever pane is next to the closed one.
+        let next: Option<u32> = .None
+        for dir in [Dir.Down, Dir.Right, Dir.Up, Dir.Left] { if neighbour(a.placed, id, dir) is .Some(n) { next = .Some(n) } }
+        if a.tabs[t].tree.remove(id) {
+            let left = a.tabs[t].tree.panes()
+            if a.tabs[t].focus == id {
+                a.tabs[t].zoom = false
+                a.tabs[t].focus = if next is .Some(n) && left.contains(n) { n } else { left[0] }
+            }
+        } else {
+            try { let _ = a.tabs.remove(t)? } catch { _ => {} }
+            if a.active > t || a.active >= a.tabs.len() && a.active > 0 { a.active -= 1 }
+        }
+    }
+    try { let gone = a.panes.remove(i)?; gone.close() } catch { _ => {} }
+    if a.tabs.len() == 0 { a.quit = true; return }
+    a.focus_moved(old)
+    a.relayout()
+}
+
+fn App.close_tab(mut a: App, i: u64) needs { Win, ghostty.Lib } {
+    if i >= a.tabs.len() { return }
+    for id in a.tabs[i].tree.panes() { a.close_pane(id) }
+}
+
+// Output from shells
+
+/// A read finished: parse it, act on what it asked for, and start the next read.
+fn App.on_output(mut a: App, block: u32, pane: u32, n: u64, error: u32, mut scratch: std.bytes.Bytes) needs { Win, ghostty.Lib } {
+    let .Some(i) = a.find_pane(pane) else { a.io.release(block); return }
+    if error != 0 || n == 0 {
+        a.io.release(block)
+        if a.panes[i].alive() && a.panes[i].close_ns == 0 { a.panes[i].close_ns = a.now + DRAIN_NS }
+        return
+    }
+    a.io.take_bytes(block, n, mut scratch)
+    let h: u64 = if a.panes[i].child is .Some(c) { c.output } else { 0 }
+    // Read ahead while this block is being parsed.
+    if h == 0 || !a.io.read(h, block) { a.io.release(block) }
+    let ready = a.panes[i].take_output(scratch.view_of(), a.now)
+    if n > 16_384 { a.busy = true }
+    if a.panes[i].close_ns != 0 { a.panes[i].close_ns = a.now + DRAIN_NS }
+    a.act_on(i)
+    if a.placed.any(|p| p.pane == pane) && ready { a.dirty = true }
+}
+
+priv fn App.act_on(mut a: App, i: u64) needs { Win, ghostty.Lib } {
+    let fx = a.panes[i].term.take_effects()
+    let id = a.panes[i].id
+    let front = id == a.focus_id()
+    a.panes[i].held_ns = if !fx.held { 0 } else if a.panes[i].held_ns == 0 { a.now } else { a.panes[i].held_ns }
+    if fx.reply.len() > 0 {
+        a.panes[i].outbox.push_bytes(fx.reply.view_of())
+        a.panes[i].flush(mut a.io)
+    }
+    if fx.title_changed {
+        a.panes[i].title = clean_label(a.panes[i].term.title())
+        a.chrome_stale = true
+        a.dirty = true
+    }
+    if fx.pwd_changed {
+        let path = report_to_path(a.panes[i].term.pwd())
+        if path.len() > 0 && path != a.panes[i].cwd { a.panes[i].cwd = path; a.dirty = true }
+    }
+    if fx.bell {
+        if !front || !a.focused { a.panes[i].bell = true; a.dirty = true }
+        if a.now > a.beep_ns { let _ = Win.message_beep(0); a.beep_ns = a.now + 250_000_000 }
+    }
+    if fx.progress is .Some(p) { a.panes[i].progress = p; a.dirty = true }
+    if fx.clipboard is .Some(text) { a.want_copy = .Some(text.clone()) }
+    if fx.notification is .Some(n) {
+        a.say(clean_label(if n.title.len() > 0 && n.body.len() > 0 { "${n.title}: ${n.body}" } else { "${n.title}${n.body}" }))
+        if !front { a.panes[i].bell = true }
+    }
+}
+
+/// Program-supplied text for the window's own UI: one line, no control characters.
+fn clean_label(text: str) -> str {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() {
+        // Bidirectional overrides could make a title read as something else.
+        if c < 32 || c >= 0x7F && c < 0xA0 || c >= 0x202A && c <= 0x202E || c >= 0x2066 && c <= 0x2069 { continue }
+        if out.len() < 256 { out.push(c) }
+    }
+    from_scalars(out)
+}
+
+fn App.on_written(mut a: App, block: u32, pane: u32) needs { Win } {
+    a.io.release(block)
+    if a.find_pane(pane) is .Some(i) {
+        a.panes[i].writing = false
+        a.panes[i].flush(mut a.io)
+    }
+}
+
+fn App.on_job(mut a: App, pane: u32, pid: u32, message: u32) needs { Win } {
+    if message != JOB_EXIT_PROCESS && message != JOB_ABNORMAL_EXIT { return }
+    let .Some(i) = a.find_pane(pane) else { return }
+    if a.panes[i].child is .Some(c) && c.pid == pid {
+        a.panes[i].exit_code = c.exit_code()
+        a.panes[i].close_ns = a.now + DRAIN_NS
+    }
+}
+
+/// Timers. Returns milliseconds until the next one, or `IDLE_MS`.
+const IDLE_MS: u64 = 60_000
+
+fn App.tick(mut a: App) -> u64 needs { Win, ghostty.Lib } {
+    let next: u64 = a.now + IDLE_MS * 1_000_000
+    if a.reload_ns != 0 { next = std.num.min<u64>(next, std.num.max<u64>(a.reload_ns, a.now)) }
+    for p in a.panes.map(|p| (p.id, p.close_ns)) {
+        if p.1 == 0 { continue }
+        if a.now < p.1 { next = std.num.min<u64>(next, p.1); continue }
+        a.shell_ended(p.0)
+        if a.quit { return 0 }
+    }
+    for i in 0..a.panes.len() {
+        let id = a.panes[i].id
+        let at = a.panes[i].wake_ns(a.now)
+        if at == 0 || !a.placed.any(|p| p.pane == id) { continue }
+        if a.now >= at { a.dirty = true } else { next = std.num.min<u64>(next, at) }
+    }
+    if a.toast is .Some(t) {
+        if a.now >= t.until_ns { a.toast = .None; a.dirty = true } else { next = std.num.min<u64>(next, t.until_ns) }
+    }
+    if a.drag is .Select { pane } {
+        if a.find_pane(pane) is .Some(i) && a.panes[i].term.autoscroll() != ghostty.Autoscroll.None {
+            let at = a.panes[i].pointer(a.m, a.x, a.y, a.now, (a.mods & ghostty.MOD_ALT) != 0)
+            a.panes[i].term.autoscroll_tick(at)
+            a.panes[i].stale = true
+            a.dirty = true
+            next = std.num.min<u64>(next, a.now + 15_000_000)
+        }
+    }
+    if a.cursor_blinks() {
+        if a.now >= a.blink_ns { a.blink_on = !a.blink_on; a.blink_ns = a.now + BLINK_NS; a.dirty = true }
+        next = std.num.min<u64>(next, a.blink_ns)
+    } else if !a.blink_on { a.blink_on = true; a.dirty = true }
+    (next - a.now + 999_999) / 1_000_000
+}
+
+priv fn App.cursor_blinks(a: App) -> bool {
+    if !a.focused { return false }
+    let .Some(i) = a.focus_index() else { return false }
+    a.panes[i].screen.cursor is .Some(c) && c.blinking
+}
+
+/// Keeps the cursor solid while typing.
+fn App.hold_blink(mut a: App) {
+    if !a.blink_on { a.dirty = true }
+    a.blink_on = true
+    a.blink_ns = a.now + BLINK_NS
+}
+
+priv fn App.shell_ended(mut a: App, id: u32) needs { Win, ghostty.Lib } {
+    let .Some(i) = a.find_pane(id) else { return }
+    let code = a.panes[i].exit_code
+    if code != 0 && a.now - a.panes[i].started_ns < FAILED_START_NS {
+        let child = a.panes[i].child.take()
+        if child is .Some(_) { match move child { .Some(c) => c.close(), .None => {} } }
+        a.panes[i].close_ns = 0
+        a.panes[i].say("the shell exited with code ${code}")
+        a.dirty = true
+    } else { a.close_pane(id) }
+}
+
+// Find
+
+fn App.start_find(mut a: App) needs { ghostty.Lib } {
+    if a.finder is .Some(_) { a.end_find() }
+    let .Some(i) = a.focus_index() else { return }
+    try {
+        let find = ghostty.Find.open(a.panes[i].term)?
+        a.finder = .Some(Finder { pane: a.panes[i].id, find })
+        // Start from the selection when it is a single short line.
+        if a.panes[i].term.selected_text() is .Some(t) && t.len() < 200 && !t.contains("\n") { a.set_query(t) }
+    } catch { _ => a.say("find is not available") }
+    a.dirty = true
+}
+
+fn App.end_find(mut a: App) needs { ghostty.Lib } {
+    let f = a.finder.take()
+    if f is .Some(_) { match move f { .Some(x) => x.find.close(), .None => {} } }
+    a.dirty = true
+}
+
+fn App.set_query(mut a: App, q: str) needs { ghostty.Lib } {
+    let f = a.finder.take()
+    match move f {
+        .Some(x) => {
+            x.query = q.clone()
+            x.find.query(q)
+            // Jump to the newest match while typing.
+            if q.len() > 0 {
+                x.find.refresh()
+                x.find.step(true)
+                if a.find_pane(x.pane) is .Some(i) { a.panes[i].stale = true }
+            }
+            a.finder = .Some(x)
+        }
+        .None => {}
+    }
+    a.dirty = true
+}
+
+fn App.find_step(mut a: App, older: bool) needs { ghostty.Lib } {
+    if a.finder is .Some(f) {
+        f.find.step(older)
+        if a.find_pane(f.pane) is .Some(i) { a.panes[i].stale = true }
+    }
+    a.dirty = true
+}
+
+/// Re-runs the search against the current screen. Called after panes are synced.
+fn App.sync_find(mut a: App) needs { ghostty.Lib } {
+    let f = a.finder.take()
+    match move f {
+        .Some(x) => {
+            if a.find_pane(x.pane) is .Some(i) && x.query.len() > 0 {
+                x.find.refresh()
+                x.matches = x.find.visible(a.panes[i].term)
+                x.total = x.find.total()
+                x.index = x.find.index()
+            } else { x.matches.clear(); x.total = 0; x.index = .None }
+            a.finder = .Some(x)
+        }
+        .None => {}
+    }
+}
+
+/// Brings every visible pane's draw cache up to date.
+fn App.sync(mut a: App) needs { ghostty.Lib } {
+    for p in a.placed.clone() { if a.find_pane(p.pane) is .Some(i) { a.panes[i].sync(a.now); a.panes[i].thumb = a.thumb(i) } }
+    a.sync_find()
+}
+
+// Actions
+
+/// Carries out a command. False means it did not apply, so its key goes to the program instead.
+fn App.run(mut a: App, action: Action) -> bool needs { Win, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let at = a.focus_index()
+    match action {
+        .NewTab => { let dir = a.next_dir(); a.new_tab(dir) }
+        .NewWindow => { if !open_window(a.next_dir()) { a.say("could not open a window") } }
+        .Close => a.close_pane(a.focus_id()),
+        .CloseTab => a.close_tab(a.active),
+        .NextTab => { if a.tabs.len() < 2 { return false }; a.go_tab((a.active + 1) % a.tabs.len()) }
+        .PrevTab => { if a.tabs.len() < 2 { return false }; a.go_tab((a.active + a.tabs.len() - 1) % a.tabs.len()) }
+        .Tab { n } => { if n.to_u64() > a.tabs.len() || a.tabs.len() < 2 { return false }; a.go_tab(n.to_u64() - 1) }
+        .LastTab => { if a.tabs.len() < 2 { return false }; a.go_tab(a.tabs.len() - 1) }
+        .MoveTab { by } => {
+            let to = a.active.to_i64() + by.to_i64()
+            if to < 0 || to >= a.tabs.len().to_i64() { return true }
+            a.tabs.swap(a.active, to.to_u64())
+            a.active = to.to_u64()
+            a.relayout()
+        }
+        .SplitRight => a.split(true),
+        .SplitDown => a.split(false),
+        .Focus { dir } => {
+            if a.active < a.tabs.len() && a.tabs[a.active].zoom { return false }
+            let .Some(id) = neighbour(a.placed, a.focus_id(), dir) else { return false }
+            a.focus_pane(id)
+        }
+        .Resize { dir } => {
+            if a.dividers.len() == 0 { return false }
+            let step = if dir == .Left || dir == .Right { a.m.cell_w * 2 } else { a.m.cell_h }
+            let id = a.focus_id()
+            a.tabs[a.active].tree.nudge(id, dir, step, a.dividers)
+            a.relayout()
+        }
+        .Equalize => { a.tabs[a.active].tree.equalize(); a.relayout() }
+        .Zoom => {
+            if a.tabs[a.active].tree.panes().len() < 2 { return true }
+            a.tabs[a.active].zoom = !a.tabs[a.active].zoom
+            a.relayout()
+        }
+        .Copy => { let _ = a.copy_selection() }
+        .Paste => a.want_paste = true,
+        .SelectAll => { if at is .Some(i) { a.panes[i].term.select_all(); a.touch(i) } }
+        .Find => a.start_find(),
+        .ScrollPage { by } => a.scroll(.Lines(by.to_i64() * a.page())),
+        .ScrollLine { by } => a.scroll(.Lines(by.to_i64())),
+        .ScrollTop => a.scroll(.Top),
+        .ScrollBottom => a.scroll(.Bottom),
+        .Prompt { by } => a.scroll(.Prompt(by.to_i64())),
+        .ClearScreen => {
+            if at is .Some(i) {
+                // Drop history here, then let the shell redraw its prompt on a clean screen.
+                a.panes[i].term.write(std.bytes.of_str("\x1b[3J").view_of())
+                a.panes[i].outbox.push_byte(12)
+                a.panes[i].flush(mut a.io)
+                a.touch(i)
+            }
+        }
+        .FontSize { by } => { a.zoom = std.f32.clamp(a.zoom + by.to_f32(), 6.0 - a.conf.font_size, 72.0 - a.conf.font_size); a.refit = true }
+        .FontReset => { a.zoom = 0.0; a.refit = true }
+        .Palette => { a.overlay = .Palette { query: "", pick: 0 }; a.dirty = true }
+        .OpenConfig => a.open_config(),
+        .ReloadConfig => { a.load_config(); a.say(if a.conf.problems.len() == 0 { "config reloaded" } else { a.conf.problems[0].clone() }) }
+        .Fullscreen => a.want_fullscreen = true,
+        .Quit => a.quit = true,
+    }
+    true
+}
+
+fn App.touch(mut a: App, i: u64) { a.panes[i].stale = true; a.dirty = true }
+
+priv fn App.page(a: App) -> i64 {
+    if a.focus_index() is .Some(i) { std.num.max<i64>(a.panes[i].term.rows.to_i64() - 1, 1) } else { 1 }
+}
+
+fn App.scroll(mut a: App, how: ghostty.Scroll) needs { ghostty.Lib } {
+    if a.focus_index() is .Some(i) { a.panes[i].term.scroll(how); a.touch(i) }
+}
+
+/// Copies the selection. False when there is none.
+fn App.copy_selection(mut a: App) -> bool needs { ghostty.Lib } {
+    let .Some(i) = a.focus_index() else { return false }
+    let .Some(text) = a.panes[i].term.selected_text() else { return false }
+    if text.len() == 0 { return false }
+    a.want_copy = .Some(text)
+    true
+}
+
+/// Clipboard text has arrived for the focused pane.
+fn App.paste(mut a: App, text: str) needs { Win, ghostty.Lib } {
+    let .Some(i) = a.focus_index() else { return }
+    // A program that brackets pastes will not run them, so only a bare prompt needs the question.
+    let guarded = a.panes[i].term.mode(ghostty.MODE_BRACKETED_PASTE)
+    if a.conf.confirm_paste && !guarded && !ghostty.paste_is_safe(text) {
+        a.overlay = .Confirm { text: text.clone() }
+        a.dirty = true
+    } else { a.paste_now(text) }
+}
+
+fn App.paste_now(mut a: App, text: str) needs { Win, ghostty.Lib } {
+    let .Some(i) = a.focus_index() else { return }
+    let out = std.bytes.Bytes.new()
+    a.panes[i].term.paste(text, mut out)
+    a.panes[i].outbox.push_bytes(out.view_of())
+    a.panes[i].term.scroll(.Bottom)
+    a.panes[i].flush(mut a.io)
+    a.touch(i)
+}
+
+// Config
+
+fn App.load_config(mut a: App) needs { ghostty.Lib, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(a.conf_path) ?? ""
+    a.conf = parse_config(text)
+    for p in a.panes {
+        p.term.set_colors(a.conf.colors)
+        p.term.set_cursor(a.conf.cursor, a.conf.cursor_blink)
+        p.term.set_scrollback(a.conf.scrollback)
+    }
+    for i in 0..a.panes.len() { a.panes[i].stale = true }
+    a.refit = true
+    a.reload_fonts = true
+}
+
+fn create_config(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder_of(path))?
+    std.sys.write_text(path, CONFIG_TEMPLATE)?
+}
+
+priv fn App.open_config(mut a: App) needs { Win, std.sys.Fs } {
+    if !is_file(a.conf_path) {
+        try { create_config(a.conf_path)? } catch { _ => { a.say("could not create ${a.conf_path}"); return } }
+        a.watch_config()
+    }
+    if !open_external(a.conf_path) { a.say("edit ${a.conf_path}") }
+}
+
+fn App.watch_config(mut a: App) needs { Win } {
+    let dir = folder_of(a.conf_path)
+    if a.conf_dir == 0 && is_dir(dir) { a.conf_dir = a.io.watch(dir) }
+}

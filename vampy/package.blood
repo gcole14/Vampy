@@ -1,0 +1,34 @@
+/// `vampy`: a terminal for Windows, drawn with `ui` and emulated by libghostty.
+Package {
+    name: "vampy"
+    version: "0.1.0"
+    entry: "vampy.main"
+    deps: [
+        Dep { name: "ghostty", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "GetLastError", "SetLastError", "CloseHandle", "GetCurrentProcessId", "VirtualAlloc", "RtlMoveMemory",
+            "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus",
+            "ReadFile", "WriteFile", "ReadDirectoryChangesW", "CreateNamedPipeW", "CreateFileW",
+            "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole",
+            "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "DeleteProcThreadAttributeList",
+            "GetProcessHeap", "HeapAlloc", "HeapFree", "CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject",
+            "CreateProcessW", "ResumeThread", "TerminateProcess", "GetExitCodeProcess", "GetFileAttributesW",
+            "VkKeyScanW", "MapVirtualKeyW", "GetKeyState", "MessageBeep", "MessageBoxW", "vampy_live_cb", "ShellExecuteW",
+            "blood_ui_post_event", "ui_win_hwnd_for_host", "blood_win_set_titlebar",
+        ]
+        windows: Link {
+            libs: ["user32", "shell32"]
+            // No console window of its own.
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    windows: Windows {
+        icon: "assets/vampy.ico"
+        product: "Vampy"
+        description: "Vampy terminal"
+    }
+}

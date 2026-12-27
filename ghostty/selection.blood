@@ -1,0 +1,149 @@
+/// Mouse selection, driven by libghostty's gesture recogniser: click counting, word and line
+/// selection, rectangular drags and autoscroll all follow Ghostty's behaviour.
+namespace ghostty
+
+/// Pointer position in pixels from the grid's top-left corner, plus the cell under it.
+@derive(Copy)
+pub struct Pointer {
+    pub x: f64
+    pub y: f64
+    pub col: u16
+    pub row: u32
+    pub t_ns: u64 = 0
+    pub rectangle: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Autoscroll { None, Up, Down }
+
+// GhosttySelectionGestureEventOption
+priv const GE_REF: i32 = 1
+priv const GE_POSITION: i32 = 2
+priv const GE_DISTANCE: i32 = 3
+priv const GE_TIME: i32 = 4
+priv const GE_INTERVAL: i32 = 5
+priv const GE_RECTANGLE: i32 = 8
+priv const GE_GEOMETRY: i32 = 9
+priv const GE_VIEWPORT: i32 = 10
+priv const REPEAT_CLICK_NS: u64 = 500_000_000
+
+/// Runs a gesture event and applies the selection it produced. A plain click produces none, which
+/// clears the old selection; an autoscroll tick that has nothing to do must leave it alone.
+fn Terminal.apply_gesture(term: Terminal, ev: Handle, clears: bool) needs { Lib } {
+    let sel = CSelection { start: GridRef {}, end: GridRef {} }
+    let code = Lib.gesture_event(term.gesture, term.t, ev, mut sel)
+    if code == 0 {
+        let _ = Lib.set_selection(term.t, OPT_SELECTION, .Some(sel))
+    } else if code == -4 && clears {
+        let _ = Lib.set_selection(term.t, OPT_SELECTION, .None)
+    }
+}
+
+fn Terminal.geometry(term: Terminal) -> CGeometry {
+    CGeometry { columns: term.cols.to_u32(), cell_w: term.cell_w, pad_left: 0, screen_h: term.rows.to_u32() * term.cell_h }
+}
+
+pub fn Terminal.select_press(term: Terminal, p: Pointer) needs { Lib } {
+    let .Some(r) = term.viewport_ref(p.col, p.row) else { return }
+    let _ = Lib.gesture_set_ref(term.press, GE_REF, .Some(r))
+    let _ = Lib.gesture_set_pos(term.press, GE_POSITION, CPosition { x: p.x, y: p.y })
+    let reach: [f64; 1] = [term.cell_w.to_f64()]
+    let _ = Lib.gesture_set_f64(term.press, GE_DISTANCE, reach[..])
+    let time: [u64; 1] = [p.t_ns]
+    let _ = Lib.gesture_set_u64(term.press, GE_TIME, time[..])
+    let every: [u64; 1] = [REPEAT_CLICK_NS]
+    let _ = Lib.gesture_set_u64(term.press, GE_INTERVAL, every[..])
+    term.apply_gesture(term.press, true)
+}
+
+pub fn Terminal.select_drag(term: Terminal, p: Pointer) needs { Lib } {
+    let .Some(r) = term.viewport_ref(p.col, p.row) else { return }
+    let _ = Lib.gesture_set_ref(term.drag, GE_REF, .Some(r))
+    let _ = Lib.gesture_set_pos(term.drag, GE_POSITION, CPosition { x: p.x, y: p.y })
+    let _ = Lib.gesture_set_geo(term.drag, GE_GEOMETRY, term.geometry())
+    let rect: [u8; 1] = [if p.rectangle { 1 } else { 0 }]
+    let _ = Lib.gesture_set_u8(term.drag, GE_RECTANGLE, rect[..])
+    term.apply_gesture(term.drag, true)
+}
+
+pub fn Terminal.select_release(term: Terminal, p: Pointer) needs { Lib } {
+    let _ = Lib.gesture_set_ref(term.release, GE_REF, term.viewport_ref(p.col, p.row))
+    let sel = CSelection { start: GridRef {}, end: GridRef {} }
+    let _ = Lib.gesture_event(term.gesture, term.t, term.release, mut sel)
+}
+
+/// Which way the viewport should scroll while the pointer is held past an edge.
+pub fn Terminal.autoscroll(term: Terminal) -> Autoscroll needs { Lib } {
+    let v: i32 = 0
+    if Lib.gesture_i32(term.gesture, term.t, 3, mut v) != 0 { return .None }
+    match v { 1 => .Up, 2 => .Down, _ => .None }
+}
+
+/// Scrolls one row in the requested direction and extends the selection. Call about every 15 ms
+/// while `autoscroll` is not `.None`.
+pub fn Terminal.autoscroll_tick(term: Terminal, p: Pointer) needs { Lib } {
+    let _ = Lib.gesture_set_pos(term.tick, GE_POSITION, CPosition { x: p.x, y: p.y })
+    let _ = Lib.gesture_set_geo(term.tick, GE_GEOMETRY, term.geometry())
+    let _ = Lib.gesture_set_coord(term.tick, GE_VIEWPORT, CCoordinate { x: p.col, y: p.row })
+    let rect: [u8; 1] = [if p.rectangle { 1 } else { 0 }]
+    let _ = Lib.gesture_set_u8(term.tick, GE_RECTANGLE, rect[..])
+    term.apply_gesture(term.tick, false)
+}
+
+pub fn Terminal.select_all(term: Terminal) needs { Lib } {
+    let sel = CSelection { start: GridRef {}, end: GridRef {} }
+    if Lib.select_all(term.t, mut sel) == 0 {
+        let _ = Lib.set_selection(term.t, OPT_SELECTION, .Some(sel))
+    }
+}
+
+pub fn Terminal.clear_selection(term: Terminal) needs { Lib } {
+    Lib.gesture_reset(term.gesture, term.t)
+    let _ = Lib.set_selection(term.t, OPT_SELECTION, .None)
+}
+
+fn Terminal.selection(term: Terminal) -> Option<CSelection> needs { Lib } {
+    let sel = CSelection { start: GridRef {}, end: GridRef {} }
+    if Lib.get_selection(term.t, DATA_SELECTION, mut sel) == 0 { .Some(sel) } else { .None }
+}
+
+pub fn Terminal.has_selection(term: Terminal) -> bool needs { Lib } {
+    term.selection() is .Some(_)
+}
+
+/// Selected text with soft-wrapped lines rejoined and trailing blanks trimmed.
+pub fn Terminal.selected_text(term: Terminal) -> Option<str> needs { Lib } {
+    let .Some(sel) = term.selection() else { return .None }
+    term.format_text(.Some(sel))
+}
+
+/// The whole active screen, including scrollback, as plain text.
+pub fn Terminal.screen_text(term: Terminal) -> str needs { Lib } {
+    match term.format_text(.None) { .Some(s) => s, .None => "" }
+}
+
+fn Terminal.format_text(term: Terminal, sel: Option<CSelection>) -> Option<str> needs { Lib } {
+    let raw: u64 = 0
+    if Lib.formatter_new(.None, mut raw, term.t) != 0 { return .None }
+    let f = Handle { raw }
+    defer Lib.formatter_free(f)
+    let on: [u8; 1] = [1]
+    let _ = Lib.formatter_set_u8(f, 2, on[..])
+    let _ = Lib.formatter_set_u8(f, 3, on[..])
+    if sel is .Some(s) {
+        if Lib.formatter_set_sel(f, 4, s) != 0 { return .None }
+    }
+    let need: u64 = 0
+    let nothing: Option<[u8]> = .None
+    let _ = Lib.formatter_buf(f, mut nothing, 0, mut need)
+    if need == 0 { return .None }
+    let bytes = std.bytes.Bytes.zeroed(need)
+    let wrote: u64 = 0
+    let code = {
+        let into: Option<[u8]> = .Some(bytes.slice_mut(0, need))
+        Lib.formatter_buf(f, mut into, need, mut wrote)
+    }
+    if code != 0 || wrote > need { return .None }
+    bytes.truncate(wrote)
+    .Some(bytes.into_str_lossy())
+}

@@ -1,0 +1,153 @@
+/// A shell running in a Windows pseudoconsole.
+namespace vampy
+
+struct Child {
+    priv pc: u64
+    priv input: u64
+    priv output: u64
+    priv process: u64
+    priv job: u64
+    pid: u32
+}
+
+struct Launch {
+    /// A full command line, program first.
+    command: str
+    /// Starting directory, or "" for the current one.
+    cwd: str = ""
+    env: Vec<(str, str)> = []
+    cols: u16
+    rows: u16
+}
+
+priv fn pack_size(cols: u16, rows: u16) -> u32 {
+    let c = std.num.min<u32>(cols.to_u32(), 32767)
+    let r = std.num.min<u32>(rows.to_u32(), 32767)
+    c | (r << 16)
+}
+
+/// The program at the start of a command line, honouring quotes.
+fn first_word(command: str) -> str {
+    let s = std.text.trim(command)
+    if s.starts_with("\"") {
+        let end = std.text.find_from(s, "\"", 1) ?? s.len()
+        return s[1..end].clone()
+    }
+    let end = std.text.find(s, " ") ?? s.len()
+    s[..end].clone()
+}
+
+/// Finds a program the way a shell would, except that the current directory is never searched.
+/// `CreateProcess` on its own would run a `pwsh.exe` planted in the starting directory.
+fn find_program(name: str) -> Option<str> needs { Win, std.sys.Env } {
+    let has_dir = name.contains("\\") || name.contains("/") || name.contains(":")
+    let has_ext = std.text.lower(name).ends_with(".exe")
+    let full = if has_ext { name.clone() } else { "${name}.exe" }
+    if has_dir { return if is_file(full) { .Some(full) } else if is_file(name) { .Some(name.clone()) } else { .None } }
+    let path = std.sys.Env.var_non_empty("PATH") ?? ""
+    for dir in std.sys.win_parse_path_dirs(path) {
+        let candidate = std.path.join_in(std.path.PathFlavor.Windows, dir, full)
+        if is_file(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+priv fn make_pipe(inbound: bool) -> (u64, u64) needs { Win } fails { std.sys.IoError } {
+    let name = std.sys.utf8_to_utf16_nul("\\\\.\\pipe\\vampy-${Win.current_pid()}-${std.sync.next_unique_id()}")
+    // Overlapped on our side, first instance only, no remote clients.
+    let mode: u32 = 0x4008_0000 | (if inbound { 1 } else { 2 })
+    let ours = Win.create_named_pipe(name.view_of(), mode, 8, 1, 65536, 262144, 0, .None)
+    if !win_valid(ours) { fail win_error("pipe") }
+    errdefer win_close(ours)
+    let access: u32 = if inbound { 0x4000_0000 } else { 0x8000_0000 }
+    let theirs = Win.create_file(name.view_of(), access, 0, .None, 3, 0, 0)
+    if !win_valid(theirs) { fail win_error("pipe") }
+    (ours, theirs)
+}
+
+fn Child.spawn(io: Io, pane: u32, how: Launch) -> Child needs { Win, std.sys.Env } fails { std.sys.IoError } {
+    let program = first_word(how.command)
+    let .Some(app) = find_program(program) else { fail std.sys.io(std.sys.IoKind.NotFound, program) }
+
+    let (output, their_out) = make_pipe(true)?
+    errdefer win_close(output)
+    defer win_close(their_out)
+    let (input, their_in) = make_pipe(false)?
+    errdefer win_close(input)
+    defer win_close(their_in)
+    if !io.attach(output) || !io.attach(input) { fail win_error("pipe") }
+
+    let pc: u64 = 0
+    let hr = Win.create_pseudo_console(pack_size(how.cols, how.rows), their_in, their_out, 0, mut pc)
+    if hr < 0 || !win_valid(pc) { fail std.sys.win_error_to_io((hr & 0xFFFF).to_u32(), "pseudoconsole") }
+    errdefer Win.close_pseudo_console(pc)
+
+    // A job object reports when the shell exits. It does not kill anything: closing a tab must not
+    // take down a GUI program that was started from it.
+    let job = Win.create_job(.None, .None)
+    if !win_valid(job) { fail win_error("job") }
+    errdefer win_close(job)
+    let port: [u64; 2] = [KEY_JOB + pane.to_u64(), io.port]
+    if Win.set_job(job, 7, port[..], 16) == 0 { fail win_error("job") }
+
+    let size: u64 = 0
+    let _ = Win.init_attrs(.None, 1, 0, mut size)
+    let heap = Win.process_heap()
+    let .Some(attrs) = Win.heap_alloc(heap, 8, size) else { fail std.sys.io_of(std.os.ENOMEM, program) }
+    defer { let _ = Win.heap_free(heap, 0, .Some(attrs)) }
+    if Win.init_attrs(.Some(attrs), 1, 0, mut size) == 0 { fail win_error(program) }
+    defer Win.delete_attrs(.Some(attrs))
+    // PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE takes the handle itself, not a pointer to it.
+    if Win.update_attr(.Some(attrs), 0, 0x20016, win_ptr(pc), 8, .None, .None) == 0 { fail win_error(program) }
+
+    // STARTUPINFOEXW. STARTF_USESTDHANDLES with null handles stops the child from inheriting ours.
+    let si: [u64; 14] = [0; 14]
+    si[0] = 112
+    si[7] = 0x100_0000_0000
+    si[13] = attrs.raw
+    let app_w = std.sys.utf8_to_utf16_nul(app)
+    let cmd_w = std.sys.utf8_to_utf16_nul(how.command)
+    let lines: Vec<str> = []
+    for kv in how.env { lines.push("${kv.0}=${kv.1}") }
+    let env_w = std.sys.win_build_env_block(lines)
+    let cwd_w = std.sys.utf8_to_utf16_nul(how.cwd)
+    let pi = ProcessInfo {}
+    let made = {
+        let app_p: Option<[u16]> = .Some(app_w.view_of())
+        let env_p: Option<[u16]> = if lines.len() > 0 { .Some(env_w.view_of()) } else { .None }
+        let cwd_p: Option<[u16]> = if how.cwd.len() > 0 { .Some(cwd_w.view_of()) } else { .None }
+        let len = cmd_w.len()
+        let cmd_p: [u16] = cmd_w.slice_mut(0, len)
+        // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+        Win.create_process(app_p, mut cmd_p, .None, .None, 0, 0x80404, env_p, cwd_p, si[..], mut pi)
+    }
+    if made == 0 { fail win_error(app) }
+    defer win_close(pi.thread)
+    if Win.assign_job(job, pi.process) == 0 || Win.resume_thread(pi.thread) == std.u32.MAX {
+        let e = win_error(app)
+        let _ = Win.terminate_process(win_ptr(pi.process), 1)
+        win_close(pi.process)
+        fail e
+    }
+    Child { pc, input, output, process: pi.process, job, pid: pi.pid }
+}
+
+fn Child.resize(c: Child, cols: u16, rows: u16) needs { Win } {
+    let _ = Win.resize_pseudo_console(c.pc, pack_size(cols, rows))
+}
+
+fn Child.exit_code(c: Child) -> u32 needs { Win } {
+    let code: u32 = 0
+    let _ = Win.exit_code(c.process, mut code)
+    code
+}
+
+/// Ends the session. Attached console programs get CTRL_CLOSE_EVENT. Our pipe ends close first so
+/// that the console host can never block writing output nobody will read.
+fn Child.close(move c: Child) needs { Win } {
+    win_close(c.input)
+    win_close(c.output)
+    Win.close_pseudo_console(c.pc)
+    win_close(c.process)
+    win_close(c.job)
+}

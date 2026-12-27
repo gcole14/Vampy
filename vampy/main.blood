@@ -1,0 +1,374 @@
+/// Vampy: a terminal for Windows.
+///
+/// Two threads. This one owns the window and all state; the other sleeps on the completion port in
+/// `io.blood` and forwards finished I/O here as window events. When nothing happens, both sleep.
+namespace vampy
+
+struct Live {
+    sh: ui.Window
+    scene: ui.Scene<u8>
+    app: App
+    shown: bool = false
+    /// Render offscreen, for tests and screenshots.
+    offscreen: bool = false
+    drawn_ns: u64 = 0
+    frames: u64 = 0
+    pointer: ui.PointerCursor = .Default
+    ime_x: f32 = -1.0
+    ime_y: f32 = -1.0
+    /// The folder `vampy.exe` is in.
+    home: str
+}
+
+/// Shortest time between frames while output is streaming.
+priv const FRAME_NS: u64 = 6_000_000
+
+fn Live.scale(l: Live) -> f32 needs { ui.WindowHost } {
+    let s: f32 = if l.sh.window_display() is .Some(d) { d.scale } else { 1.0 }
+    if l.offscreen { 2.0 } else if s >= 0.5 && s <= 8.0 { s } else { 1.0 }
+}
+
+/// Measures fonts again after a scale, size or family change.
+fn Live.refit(mut l: Live) needs { ui.WindowHost, ghostty.Lib } {
+    if l.app.reload_fonts {
+        let family = l.app.conf.font_family.clone()
+        let fonts = load_fonts(mut l.sh, family, l.home)
+        l.app.m.faces = fonts.faces
+        if !fonts.found && l.app.conf.problems.len() == 0 { l.app.say("no font named ${family}, using the built-in one") }
+        let c = l.app.conf.colors.background
+        let light = c.r.to_u32() * 3 + c.g.to_u32() * 6 + c.b.to_u32() > 1280
+        let _ = l.sh.set_theme(if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
+    }
+    l.app.reload_fonts = false
+    l.app.refit = false
+    l.app.m = measure(l.sh, l.app.conf, l.app.zoom, l.scale(), l.app.m.faces)
+    l.app.relayout()
+}
+
+fn Live.resized(mut l: Live, w_pt: f32, h_pt: f32) needs { ui.WindowHost, ghostty.Lib } {
+    let s = l.scale()
+    l.app.w = std.f32.round(w_pt * s).to_i32()
+    l.app.h = std.f32.round(h_pt * s).to_i32()
+    l.scene.input_with(mut l.app, ui.Input.Resize { width: w_pt, height: h_pt }, paint, ignore)
+    if s != l.app.m.scale || l.app.refit { l.refit() } else { l.app.relayout() }
+}
+
+priv fn ignore(mut _a: App, move _m: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> { cmds }
+
+fn Live.frame(mut l: Live) needs { ui.WindowHost, ghostty.Lib, Win } {
+    if l.app.refit { l.refit() }
+    if l.app.dirty {
+        l.app.sync()
+        l.app.dirty = false
+        l.scene.invalidate()
+        let kind = l.scene.step_host_with(l.app, mut l.sh, paint)
+        l.present(kind)
+        l.frames += 1
+    } else if l.sh.has_pending_submit() { l.present(.Idle) }
+    if l.app.chrome_stale { l.sync_chrome() }
+    l.sync_ime()
+}
+
+priv fn Live.present(mut l: Live, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
+    if l.offscreen {
+        let _ = l.sh.present_offscreen(mut l.scene, kind, false)
+    } else if !(kind is .Idle) || l.sh.has_pending_submit() {
+        let _ = l.sh.present(mut l.scene, kind, false)
+        if !l.shown { l.shown = true; l.sh.set_visible(true) }
+    }
+}
+
+/// Window title and the parts of the title bar that take clicks.
+priv fn Live.sync_chrome(mut l: Live) needs { ui.WindowHost, Win } {
+    l.app.chrome_stale = false
+    if l.offscreen { return }
+    if l.app.focus_index() is .Some(i) { let _ = l.sh.set_title(pane_label(l.app, i)) }
+    let k = 1.0 / l.app.m.scale
+    let keep: Vec<f32> = []
+    for t in l.app.tab_areas { keep.push(t.x.to_f32() * k); keep.push(0.0); keep.push(t.w.to_f32() * k); keep.push(BAR) }
+    let q = l.app.plus
+    keep.push(q.x.to_f32() * k); keep.push(0.0); keep.push(q.w.to_f32() * k); keep.push(BAR)
+    let _ = Win.set_titlebar(Win.hwnd_for_host(l.sh.host_handle()), BAR, 0, keep.view_of(), (keep.len() / 4).to_u32())
+}
+
+/// Keeps the input-method window beside the cursor.
+priv fn Live.sync_ime(mut l: Live) needs { ui.WindowHost } {
+    if l.offscreen || !l.app.focused { return }
+    let .Some(i) = l.app.focus_index() else { return }
+    let .Some(c) = l.app.panes[i].screen.cursor else { return }
+    let m = l.app.m
+    let k = 1.0 / m.scale
+    let x = (l.app.panes[i].grid.x + c.col.to_i32() * m.cell_w).to_f32() * k
+    let y = (l.app.panes[i].grid.y + c.row.to_i32() * m.cell_h).to_f32() * k
+    if x == l.ime_x && y == l.ime_y { return }
+    let at = ui.Rect.new(x, y, m.cell_w.to_f32() * k, m.cell_h.to_f32() * k)
+    if l.sh.set_ime_cursor(ui.ImeCursor.at(at, 0, 0)) { l.ime_x = x; l.ime_y = y }
+}
+
+/// Called by the window host while Windows runs its own loop for a resize drag, when `poll` cannot
+/// return. The state is in its box for the duration of the poll, so it can be borrowed here.
+@c_fn("vampy_live_cb")
+pub fn on_live(_host: u64, ev: ui.engine.HostEvent, id: u64) -> u64 needs { ui.WindowHost, ghostty.Lib, Win } {
+    if id == 0 || ev.kind != ui.engine.EV_RESIZE { return 0 }
+    let l = std.hot.box_take<Live>(id)
+    l.resized(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+    l.frame()
+    std.hot.box_put<Live>(id, move l)
+    1
+}
+
+fn Live.on_event(mut l: Live, e: ui.engine.HostEvent, mut scratch: std.bytes.Bytes) needs { ui.WindowHost, ghostty.Lib, Win, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let mods = host_mods(e.mods)
+    let repeat = (e.mods & ui.engine.MOD_REPEAT) != 0
+    let s = l.app.m.scale / 16.0
+    let x = std.f32.floor(e.a.to_f32() * s).to_i32()
+    let y = std.f32.floor(e.b.to_f32() * s).to_i32()
+    let button = (e.mods >> 16) & 3
+    if e.kind == EV_IO {
+        let block = e.a.to_u32()
+        match l.app.io.op(block) {
+            .Read { pane } => l.app.on_output(block, pane, e.b.to_u64(), e.mods, mut scratch),
+            .Write { pane } => l.app.on_written(block, pane),
+            .Watch => {
+                // Editors save in several steps, so wait for the last before reading.
+                l.app.reload_ns = l.app.now + 120_000_000
+                if !l.app.io.rewatch(l.app.conf_dir, block) { l.app.io.release(block) }
+            }
+            .Free => {}
+        }
+        return
+    }
+    if e.kind == EV_JOB { l.app.on_job(e.a.to_u32(), e.b.to_u32(), e.mods); return }
+    match e.kind {
+        2 => l.resized(e.a.to_f32() / 16.0, e.b.to_f32() / 16.0),
+        3 => { l.app.mods = mods; l.app.on_move(x, y, e.t_ns) }
+        4 => { l.app.mods = mods; l.app.on_move(x, y, e.t_ns); l.app.on_down(button, e.t_ns) }
+        5 => { l.app.mods = mods; l.app.on_move(x, y, e.t_ns); l.app.on_up(button) }
+        6 => { l.app.mods = mods; l.app.on_wheel(e.b.to_f32() / 16.0) }
+        7 => l.app.on_key(e.a.to_u32(), e.b, mods, repeat),
+        8 => l.app.on_text(e.a.to_u32(), e.b.to_u32(), mods, repeat),
+        18 => l.app.on_key_up(e.a.to_u32(), e.b, mods),
+        14 => { l.app.mods = mods; l.app.find_link() }
+        12 | 13 => {
+            let on = e.kind == 13
+            if on != l.app.focused {
+                l.app.focused = on
+                l.app.dirty = true
+                l.app.eaten.clear()
+                l.app.report_focus(l.app.focus_id(), on)
+                if on { l.app.chrome_stale = true; if l.app.focus_index() is .Some(i) { l.app.panes[i].bell = false } }
+            }
+        }
+        15 | 16 => {
+            let buf = std.bytes.Bytes.zeroed(4096)
+            let n = {
+                let into: [u8] = buf.slice_mut(0, 4096)
+                if e.kind == 15 { l.sh.ime_preedit(mut into) } else { l.sh.ime_commit(mut into) }
+            }
+            buf.truncate(std.num.min<u64>(n, 4096))
+            let text = buf.into_str_lossy()
+            if e.kind == 15 { l.app.preedit = text } else { l.app.preedit = ""; if text.len() > 0 { l.app.send_text(text) } }
+            l.app.dirty = true
+        }
+        10 => l.app.quit = true,
+        1 => l.app.dirty = true,
+        _ => {}
+    }
+}
+
+/// Carries out what the app asked of the window during the last batch of events.
+priv fn Live.settle(mut l: Live) needs { ui.WindowHost, ghostty.Lib, Win, std.sys.Fs } {
+    if l.app.want_copy.take() is .Some(text) { let _ = l.sh.clipboard_write(text) }
+    if l.app.want_paste {
+        l.app.want_paste = false
+        if l.sh.clipboard_read() is .Some(text) { l.app.on_clipboard(text) }
+    }
+    if l.app.want_fullscreen {
+        l.app.want_fullscreen = false
+        let _ = ui.WindowHost.toggle_fullscreen(l.sh.host_handle())
+    }
+    if l.app.reload_ns != 0 && l.app.now >= l.app.reload_ns {
+        l.app.reload_ns = 0
+        l.app.load_config()
+        if l.app.conf.problems.len() > 0 { l.app.say("vampy.conf ${l.app.conf.problems[0]}") }
+    }
+    l.app.tell_sizes()
+    let want = l.app.cursor()
+    if want != l.pointer && l.sh.set_cursor(want) { l.pointer = want }
+}
+
+struct Args {
+    dir: str = ""
+    command: str = ""
+    config: str = ""
+    /// Render offscreen, save this PNG and exit.
+    shot: str = ""
+    keys: str = ""
+    wait_ms: u64 = 1500
+    problem: str = ""
+}
+
+fn parse_args(words: Vec<str>) -> Args {
+    let a = Args {}
+    let i: u64 = 0
+    while i < words.len() {
+        let next = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        match words[i] {
+            "--dir" => { a.dir = next; i += 1 }
+            "--config" => { a.config = next; i += 1 }
+            "--screenshot" => { a.shot = next; i += 1 }
+            "--keys" => { a.keys = next; i += 1 }
+            "--wait" => { a.wait_ms = std.text.parse_u64(next) ?? 1500; i += 1 }
+            "-e" => {
+                let rest: Vec<str> = []
+                for j in (i + 1)..words.len() { rest.push(if words[j].contains(" ") { "\"${words[j]}\"" } else { words[j].clone() }) }
+                a.command = std.text.join(rest, " ")
+                return a
+            }
+            _ => { if a.problem.len() == 0 { a.problem = "unknown option ${words[i]}" } }
+        }
+        i += 1
+    }
+    a
+}
+
+/// Where new shells start: the directory Vampy was started in, unless that is just where it lives.
+priv fn start_dir(asked: str, home: str) -> str needs { Win, std.sys.Env, std.sys.Process, std.sys.FsSys } {
+    if is_dir(asked) { return asked.clone() }
+    let here = std.sys.cwd() ?? ""
+    let exe = std.sys.Process.self_path() ?? ""
+    let low = std.text.lower(here)
+    let root = std.text.lower(std.sys.Env.var_non_empty("SystemRoot") ?? "c:\\windows")
+    if here.len() == 0 || low.starts_with(root) || low == std.text.lower(folder_of(exe)) { home.clone() } else { here }
+}
+
+pub fn main() -> u8 {
+    provide {
+        Win, ui.WindowHost, ghostty.Lib, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess,
+        std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        try { start(parse_args(std.os.args()))? } catch {
+            ghostty.VtError.OutOfMemory => { fatal("Not enough memory."); 1 }
+            ghostty.VtError.Rejected { code } => { fatal("libghostty refused to start (code ${code})."); 1 }
+            std.sys.IoError { kind, path, .. } => { fatal("${path}: ${kind}"); 1 }
+        }
+    }
+}
+
+fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ghostty.VtError } {
+    let home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
+    let conf_path = if args.config.len() > 0 { args.config.clone() } else {
+        "${std.sys.Env.var_non_empty("APPDATA") ?? home}\\vampy\\vampy.conf"
+    }
+    let conf = parse_config(std.sys.Fs.read_text(conf_path) ?? "")
+    if args.command.len() > 0 { conf.command = args.command.clone(); conf.shell_integration = false }
+    let offscreen = args.shot.len() > 0
+
+    let sh = ui.Window.open(1000.0, 640.0, "vampy", ui.tokens.Theme.Dark, if offscreen {
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x }
+    } else {
+        ui.SurfaceMode.Standard { start_hidden: true, unified_toolbar: true, tabbed: true, min_w_pt: 360.0, min_h_pt: 160.0 }
+    })
+    if !sh.is_open() { fail std.sys.io(std.sys.IoKind.NotFound, "window") }
+    let scene = ui.Scene.open<u8>(256, 1000.0, 640.0)
+    scene.prefer(.Instant)
+    scene.reserve_paint(2048)
+    scene.reserve_paint_text(2048)
+    let io = Io.open()?
+    let port = io.port
+    let base = io.base
+    let host = sh.host_handle()
+    let app = App { conf, conf_path, io, input: ghostty.Input.open()?, home, now: std.sys.Clock.now(), reload_fonts: true, refit: true }
+    let l = Live { sh, scene, app, offscreen, home: folder_of(std.sys.Process.self_path() ?? "") }
+
+    // Size the window to the configured number of cells.
+    l.refit()
+    let m = l.app.m
+    let w = std.f32.ceil((l.app.conf.cols.to_i32() * m.cell_w + 2 * m.pad).to_f32() / m.scale)
+    let h = std.f32.ceil((l.app.conf.rows.to_i32() * m.cell_h + 2 * m.pad).to_f32() / m.scale) + BAR
+    if l.sh.window_display() is .Some(d) {
+        w = std.f32.min(w, d.visible.lane(2))
+        h = std.f32.min(h, d.visible.lane(3))
+    }
+    l.sh.set_logical_size(w.to_u32(), h.to_u32())
+    l.resized(w, h)
+    l.app.new_tab(start_dir(args.dir, l.app.home))
+    l.app.watch_config()
+    if args.problem.len() > 0 { l.app.say(args.problem) }
+    else if l.app.conf.problems.len() > 0 { l.app.say("vampy.conf ${l.app.conf.problems[0]}") }
+
+    scope {
+        let worker = fork { io_forward(port, base, host) }
+        let id = std.hot.box_new<Live>(move l)
+        run_loop(id, host, args)
+        let done = std.hot.box_into_inner<Live>(id)
+        while done.app.panes.len() > 0 { try { let p = done.app.panes.pop()?; p.close() } catch { _ => { break } } }
+        done.app.io.shut_down()
+        done.sh.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    0
+}
+
+priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let scratch = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    let keys = args.keys.clone()
+    let wait: u64 = 0
+    loop {
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
+            ui.poll_live(host, wait, mut into, Win.live_cb(), id)
+        }
+        let l = std.hot.box_take<Live>(id)
+        l.app.now = std.sys.Clock.now()
+        for i in 0..n {
+            l.on_event(events.get(i), mut scratch)
+            if l.app.quit { break }
+        }
+        let next = if l.app.quit { 0 } else { l.app.tick() }
+        if !l.app.quit { l.settle() }
+        let age = l.app.now - l.drawn_ns
+        if !l.app.quit && (l.app.dirty || l.app.refit || l.app.chrome_stale || l.sh.has_pending_submit()) {
+            if age >= FRAME_NS || n < 64 && !l.app.busy {
+                l.frame()
+                l.drawn_ns = std.sys.Clock.now()
+                wait = if l.sh.has_pending_submit() { 1 } else { next }
+            } else { wait = std.num.min<u64>(next, (FRAME_NS - age + 999_999) / 1_000_000) }
+        } else { wait = next }
+        l.app.busy = false
+        if args.shot.len() > 0 {
+            wait = std.num.min<u64>(wait, 10)
+            let up = (std.sys.Clock.now() - began) / 1_000_000
+            if keys.len() > 0 && up > args.wait_ms / 2 { l.app.type_keys(keys); keys = "" }
+            if up > args.wait_ms {
+                l.app.dirty = true
+                l.frame()
+                let _ = l.sh.screenshot(args.shot)
+                l.app.quit = true
+            }
+        }
+        let quit = l.app.quit || !l.sh.is_open()
+        std.hot.box_put<Live>(id, move l)
+        if quit { return }
+    }
+}
+
+/// Scripted input for `--keys`: plain text, or a chord in angle brackets such as `<ctrl+shift+p>`.
+priv fn App.type_keys(mut a: App, script: str) needs { Win, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let rest = script.clone()
+    while rest.len() > 0 {
+        if rest.starts_with("<") && (rest.find(">") ?? 0) > 1 {
+            let end = rest.find(">") ?? 0
+            if parse_chord(rest[1..end]) is .Some(c) { a.on_key(c.key, 0, c.mods, false) }
+            rest = rest[end + 1..].clone()
+        } else {
+            let cps = scalars(rest)
+            a.on_text(0, cps[0], 0, false)
+            let tail: Vec<u32> = []
+            for i in 1..cps.len() { tail.push(cps[i]) }
+            rest = from_scalars(tail)
+        }
+    }
+}

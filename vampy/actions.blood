@@ -1,0 +1,192 @@
+/// Everything Vampy can do, by name, and the keys that do it.
+namespace vampy
+
+@derive(Copy, Eq, Show)
+enum Action {
+    NewTab
+    NewWindow
+    Close
+    CloseTab
+    NextTab
+    PrevTab
+    Tab { n: u8 }
+    LastTab
+    MoveTab { by: i8 }
+    SplitRight
+    SplitDown
+    Focus { dir: Dir }
+    Resize { dir: Dir }
+    Equalize
+    Zoom
+    Copy
+    Paste
+    SelectAll
+    Find
+    ScrollPage { by: i8 }
+    ScrollLine { by: i8 }
+    ScrollTop
+    ScrollBottom
+    Prompt { by: i8 }
+    ClearScreen
+    FontSize { by: i8 }
+    FontReset
+    Palette
+    OpenConfig
+    ReloadConfig
+    Fullscreen
+    Quit
+}
+
+struct Command { action: Action, name: str, label: str }
+
+/// Config names (after Ghostty's where one exists) and palette labels.
+fn commands() -> Vec<Command> {
+    let out: Vec<Command> = []
+    out.push(Command { action: .NewTab, name: "new_tab", label: "new tab" })
+    out.push(Command { action: .NewWindow, name: "new_window", label: "new window" })
+    out.push(Command { action: .Close, name: "close", label: "close pane" })
+    out.push(Command { action: .CloseTab, name: "close_tab", label: "close tab" })
+    out.push(Command { action: .NextTab, name: "next_tab", label: "next tab" })
+    out.push(Command { action: .PrevTab, name: "previous_tab", label: "previous tab" })
+    out.push(Command { action: .LastTab, name: "last_tab", label: "last tab" })
+    out.push(Command { action: .MoveTab { by: -1 }, name: "move_tab_left", label: "move tab left" })
+    out.push(Command { action: .MoveTab { by: 1 }, name: "move_tab_right", label: "move tab right" })
+    out.push(Command { action: .SplitRight, name: "split_right", label: "split right" })
+    out.push(Command { action: .SplitDown, name: "split_down", label: "split down" })
+    out.push(Command { action: .Focus { dir: .Left }, name: "focus_left", label: "focus pane on the left" })
+    out.push(Command { action: .Focus { dir: .Right }, name: "focus_right", label: "focus pane on the right" })
+    out.push(Command { action: .Focus { dir: .Up }, name: "focus_up", label: "focus pane above" })
+    out.push(Command { action: .Focus { dir: .Down }, name: "focus_down", label: "focus pane below" })
+    out.push(Command { action: .Resize { dir: .Left }, name: "resize_left", label: "move divider left" })
+    out.push(Command { action: .Resize { dir: .Right }, name: "resize_right", label: "move divider right" })
+    out.push(Command { action: .Resize { dir: .Up }, name: "resize_up", label: "move divider up" })
+    out.push(Command { action: .Resize { dir: .Down }, name: "resize_down", label: "move divider down" })
+    out.push(Command { action: .Equalize, name: "equalize_splits", label: "make splits equal" })
+    out.push(Command { action: .Zoom, name: "toggle_split_zoom", label: "zoom pane" })
+    out.push(Command { action: .Copy, name: "copy", label: "copy" })
+    out.push(Command { action: .Paste, name: "paste", label: "paste" })
+    out.push(Command { action: .SelectAll, name: "select_all", label: "select all" })
+    out.push(Command { action: .Find, name: "find", label: "find" })
+    out.push(Command { action: .ScrollPage { by: -1 }, name: "scroll_page_up", label: "scroll up a page" })
+    out.push(Command { action: .ScrollPage { by: 1 }, name: "scroll_page_down", label: "scroll down a page" })
+    out.push(Command { action: .ScrollLine { by: -1 }, name: "scroll_line_up", label: "scroll up a line" })
+    out.push(Command { action: .ScrollLine { by: 1 }, name: "scroll_line_down", label: "scroll down a line" })
+    out.push(Command { action: .ScrollTop, name: "scroll_to_top", label: "scroll to top" })
+    out.push(Command { action: .ScrollBottom, name: "scroll_to_bottom", label: "scroll to bottom" })
+    out.push(Command { action: .Prompt { by: -1 }, name: "previous_prompt", label: "jump to previous prompt" })
+    out.push(Command { action: .Prompt { by: 1 }, name: "next_prompt", label: "jump to next prompt" })
+    out.push(Command { action: .ClearScreen, name: "clear_screen", label: "clear screen and history" })
+    out.push(Command { action: .FontSize { by: 1 }, name: "increase_font_size", label: "larger text" })
+    out.push(Command { action: .FontSize { by: -1 }, name: "decrease_font_size", label: "smaller text" })
+    out.push(Command { action: .FontReset, name: "reset_font_size", label: "reset text size" })
+    out.push(Command { action: .Palette, name: "command_palette", label: "command palette" })
+    out.push(Command { action: .OpenConfig, name: "open_config", label: "open config file" })
+    out.push(Command { action: .ReloadConfig, name: "reload_config", label: "reload config" })
+    out.push(Command { action: .Fullscreen, name: "toggle_fullscreen", label: "full screen" })
+    out.push(Command { action: .Quit, name: "quit", label: "quit" })
+    out
+}
+
+fn parse_action(name: str) -> Option<Action> {
+    if name.starts_with("goto_tab_") {
+        let n = std.text.parse_u64(name["goto_tab_".len()..]) ?? 0
+        return if n >= 1 && n <= 9 { .Some(.Tab { n: n.to_u8() }) } else { .None }
+    }
+    for c in commands() { if c.name == name { return .Some(c.action) } }
+    .None
+}
+
+/// A key with modifiers (`ghostty.MOD_*`). `key` is a lowercase character or a `ui.engine.KEY_*` code.
+@derive(Copy, Eq, Show)
+struct Chord { mods: u16, key: u32 }
+
+struct Bind { chord: Chord, action: Action }
+
+priv const NAMED: [(str, u32); 27] = [
+    ("tab", 9), ("enter", 13), ("escape", 27), ("space", 32), ("backspace", 127),
+    ("up", 0xF700), ("down", 0xF701), ("left", 0xF702), ("right", 0xF703),
+    ("f1", 0xF704), ("f2", 0xF705), ("f3", 0xF706), ("f4", 0xF707), ("f5", 0xF708), ("f6", 0xF709),
+    ("f7", 0xF70A), ("f8", 0xF70B), ("f9", 0xF70C), ("f10", 0xF70D), ("f11", 0xF70E), ("f12", 0xF70F),
+    ("insert", 0xF727), ("delete", 0xF728), ("home", 0xF729), ("end", 0xF72B),
+    ("page_up", 0xF72C), ("page_down", 0xF72D),
+]
+
+/// Parses `ctrl+shift+t`. Character keys use what the key types without Shift.
+fn parse_chord(text: str) -> Option<Chord> {
+    let mods: u16 = 0
+    let rest = std.text.lower(std.text.trim(text))
+    loop {
+        let cut = rest.find("+") ?? 0
+        if cut == 0 { break }
+        let word = rest[..cut].clone()
+        mods = mods | match word {
+            "ctrl" | "control" => ghostty.MOD_CTRL,
+            "shift" => ghostty.MOD_SHIFT,
+            "alt" => ghostty.MOD_ALT,
+            _ => { return .None }
+        }
+        rest = rest[cut + 1..].clone()
+    }
+    for n in NAMED { if n.0 == rest { return .Some(Chord { mods, key: n.1 }) } }
+    let word = match rest { "plus" | "+" => "=", "minus" => "-", "comma" => ",", _ => rest }
+    let cps = scalars(word)
+    if cps.len() != 1 || cps[0] <= 32 { return .None }
+    .Some(Chord { mods, key: cps[0] })
+}
+
+fn Chord.label(c: Chord) -> str {
+    let out = ""
+    if (c.mods & ghostty.MOD_CTRL) != 0 { out = "ctrl " }
+    if (c.mods & ghostty.MOD_ALT) != 0 { out = "${out}alt " }
+    if (c.mods & ghostty.MOD_SHIFT) != 0 { out = "${out}shift " }
+    for n in NAMED { if n.1 == c.key { return "${out}${n.0}" } }
+    let b = std.bytes.Bytes.new()
+    b.push_scalar(c.key)
+    "${out}${b.into_str_lossy()}"
+}
+
+/// Windows Terminal's habits where it has them, Ghostty's elsewhere.
+fn default_binds() -> Vec<Bind> {
+    let table: [(str, str); 52] = [
+        ("ctrl+shift+t", "new_tab"), ("ctrl+shift+n", "new_window"), ("ctrl+shift+w", "close"),
+        ("ctrl+tab", "next_tab"), ("ctrl+shift+tab", "previous_tab"),
+        ("ctrl+shift+page_up", "move_tab_left"), ("ctrl+shift+page_down", "move_tab_right"),
+        ("alt+1", "goto_tab_1"), ("alt+2", "goto_tab_2"), ("alt+3", "goto_tab_3"), ("alt+4", "goto_tab_4"),
+        ("alt+5", "goto_tab_5"), ("alt+6", "goto_tab_6"), ("alt+7", "goto_tab_7"), ("alt+8", "goto_tab_8"),
+        ("alt+9", "last_tab"),
+        ("ctrl+shift+o", "split_right"), ("ctrl+shift+e", "split_down"),
+        ("alt+shift+plus", "split_right"), ("alt+shift+minus", "split_down"),
+        ("ctrl+alt+left", "focus_left"), ("ctrl+alt+right", "focus_right"),
+        ("ctrl+alt+up", "focus_up"), ("ctrl+alt+down", "focus_down"),
+        ("alt+shift+left", "resize_left"), ("alt+shift+right", "resize_right"),
+        ("alt+shift+up", "resize_up"), ("alt+shift+down", "resize_down"),
+        ("ctrl+shift+enter", "toggle_split_zoom"),
+        ("ctrl+shift+c", "copy"), ("ctrl+insert", "copy"),
+        ("ctrl+shift+v", "paste"), ("ctrl+v", "paste"), ("shift+insert", "paste"),
+        ("ctrl+shift+a", "select_all"), ("ctrl+shift+f", "find"),
+        ("shift+page_up", "scroll_page_up"), ("shift+page_down", "scroll_page_down"),
+        ("ctrl+shift+home", "scroll_to_top"), ("ctrl+shift+end", "scroll_to_bottom"),
+        ("ctrl+shift+up", "previous_prompt"), ("ctrl+shift+down", "next_prompt"),
+        ("ctrl+shift+k", "clear_screen"),
+        ("ctrl+plus", "increase_font_size"), ("ctrl+shift+plus", "increase_font_size"),
+        ("ctrl+minus", "decrease_font_size"), ("ctrl+0", "reset_font_size"),
+        ("ctrl+shift+p", "command_palette"), ("ctrl+comma", "open_config"), ("ctrl+shift+comma", "reload_config"),
+        ("alt+enter", "toggle_fullscreen"), ("ctrl+shift+q", "quit"),
+    ]
+    let out: Vec<Bind> = []
+    for row in table {
+        if parse_chord(row.0) is .Some(chord) && parse_action(row.1) is .Some(action) { out.push(Bind { chord, action }) }
+    }
+    out
+}
+
+fn bound(binds: Vec<Bind>, chord: Chord) -> Option<Action> {
+    for b in binds { if b.chord == chord { return .Some(b.action) } }
+    .None
+}
+
+/// The shortcut shown next to a command, or "".
+fn shortcut_for(binds: Vec<Bind>, action: Action) -> str {
+    for b in binds { if b.action == action { return b.chord.label() } }
+    ""
+}

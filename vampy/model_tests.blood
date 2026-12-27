@@ -1,0 +1,231 @@
+namespace vampy
+
+priv fn covered(art: Vec<Block>, x: f32, y: f32) -> bool {
+    for b in art { if b.alpha > 0.5 && x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h { return true } }
+    false
+}
+
+test "lines reach every cell edge they should join" {
+    let sizes: [(i32, i32); 4] = [(9, 19), (8, 16), (13, 27), (20, 41)]
+    for size in sizes {
+        let (w, h) = size
+        let t: i32 = if w > 12 { 2 } else { 1 }
+        let mid_x = (w / 2).to_f32()
+        let mid_y = (h / 2).to_f32()
+        // U+253C, a light cross, touches all four edges and its centre.
+        let cross = cell_art(0x253C, w, h, t)
+        let cx = ((w - t) / 2).to_f32()
+        let cy = ((h - t) / 2).to_f32()
+        assert covered(cross, cx, 0.0) && covered(cross, cx, h.to_f32() - 1.0)
+        assert covered(cross, 0.0, cy) && covered(cross, w.to_f32() - 1.0, cy)
+        assert covered(cross, cx, cy)
+        // U+256D, a rounded corner, meets the same line positions on the right and bottom only.
+        let arc = cell_art(0x256D, w, h, t)
+        assert covered(arc, cx, h.to_f32() - 1.0) && covered(arc, w.to_f32() - 1.0, cy)
+        assert !covered(arc, 0.0, 0.0) && !covered(arc, cx, 0.0)
+        // U+2588 fills the cell; U+2580 and U+2584 tile it.
+        assert covered(cell_art(0x2588, w, h, t), 0.0, 0.0)
+        for y in 0..h {
+            let top = covered(cell_art(0x2580, w, h, t), mid_x, y.to_f32())
+            let low = covered(cell_art(0x2584, w, h, t), mid_x, y.to_f32())
+            assert top != low
+        }
+        assert covered(cell_art(0xE0B0, w, h, t), 0.0, mid_y)
+    }
+}
+
+test "no drawn character leaves its cell" {
+    let all = build_glyphs(9, 19, 1)
+    assert all.len() == 164
+    for art in all {
+        assert art.len() > 0
+        for b in art { assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= 9.0 && b.y + b.h <= 19.0 }
+    }
+}
+
+priv fn placed(t: Tree, w: i32, h: i32) -> (Vec<Placed>, Vec<Divider>) {
+    let p: Vec<Placed> = []
+    let d: Vec<Divider> = []
+    t.place(Area { w, h }, 1, mut p, mut d)
+    (p, d)
+}
+
+test "splits tile the area, move focus and collapse" {
+    let t = Tree.one(1)
+    t.split(1, 2, true)
+    t.split(2, 3, false)
+    let (p, d) = placed(t, 101, 51)
+    assert p.len() == 3 && d.len() == 2
+    assert p[0].area == Area { x: 0, y: 0, w: 50, h: 51 }
+    assert p[1].area == Area { x: 51, y: 0, w: 50, h: 25 }
+    assert p[2].area == Area { x: 51, y: 26, w: 50, h: 25 }
+    assert neighbour(p, 1, .Right) is .Some(r) && r == 2
+    assert neighbour(p, 3, .Up) is .Some(u) && u == 2
+    assert neighbour(p, 3, .Left) is .Some(l) && l == 1
+    assert neighbour(p, 1, .Left) is .None
+    t.nudge(3, .Left, 10, d)
+    let (q, _) = placed(t, 101, 51)
+    assert q[0].area.w == 40
+    assert t.remove(2)
+    assert t.panes() == [1, 3]
+    assert t.remove(1)
+    assert !t.remove(3)
+}
+
+test "equal splits count panes, not nodes" {
+    let t = Tree.one(1)
+    t.split(1, 2, true)
+    t.split(2, 3, true)
+    t.equalize()
+    let (p, _) = placed(t, 302, 10)
+    assert p[0].area.w == 100 && p[1].area.w == 100 && p[2].area.w == 100
+}
+
+test "every default shortcut parses, and none is bound twice" {
+    let binds = default_binds()
+    assert binds.len() == 52
+    for i in 0..binds.len() { for j in 0..i { assert binds[i].chord != binds[j].chord } }
+    assert parse_chord("Ctrl+Shift+T") is .Some(c) && c == Chord { mods: ghostty.MOD_CTRL | ghostty.MOD_SHIFT, key: 't' }
+    assert parse_chord("ctrl+plus") is .Some(p) && p.key == '='
+    assert parse_chord("hyper+x") is .None
+    assert parse_chord("ctrl+") is .None
+    assert shortcut_for(binds, .NewTab) == "ctrl shift t"
+}
+
+test "every command name parses back to its action" {
+    for c in commands() { assert parse_action(c.name) is .Some(a) && a == c.action }
+}
+
+test "config overrides, reports and never fails" {
+    let c = parse_config("# note\nfont-size = 18\nbackground = #102030\npalette = 1=ff0000\nkeybind = ctrl+v=none\nkeybind = ctrl+shift+d=split_right\nnope = 1\nfont-size = huge\njunk\ncursor-style = block\n")
+    assert c.font_size == 18.0
+    assert c.colors.background == ghostty.Rgb { r: 16, g: 32, b: 48 }
+    assert c.colors.ansi[1] == ghostty.Rgb { r: 255, g: 0, b: 0 }
+    assert bound(c.binds, Chord { mods: ghostty.MOD_CTRL, key: 'v' }) is .None
+    assert bound(c.binds, Chord { mods: ghostty.MOD_CTRL | ghostty.MOD_SHIFT, key: 'd' }) is .Some(a) && a == Action.SplitRight
+    assert c.cursor == ghostty.CursorShape.Block
+    assert c.problems == ["line 7: unknown setting nope", "line 8: bad value for font-size", "line 9: expected key = value"]
+}
+
+test "every setting in the config template is valid once uncommented" {
+    assert parse_config(CONFIG_TEMPLATE).problems.len() == 0
+    assert parse_config(std.text.replace(CONFIG_TEMPLATE, "\n# ", "\n")).problems.len() == 0
+}
+
+priv fn link_in(line: str, at: u64) -> str {
+    if url_at(scalars(line), at) is .Some(u) { u.0 } else { "" }
+}
+
+test "links end where the address does" {
+    assert link_in("see https://a.io/x?y=1. Then", 8) == "https://a.io/x?y=1"
+    assert link_in("(https://a.io/b_(c))", 5) == "https://a.io/b_(c)"
+    assert link_in("(https://a.io/b)", 5) == "https://a.io/b"
+    assert link_in("see https://a.io", 1) == ""
+    assert link_in("file:///c:/x", 3) == ""
+    assert link_in("javascript:alert(1)", 3) == ""
+}
+
+test "reported directories become Windows paths or nothing" {
+    assert report_to_path("C:\\src\\a b") == "C:\\src\\a b"
+    assert report_to_path("\"C:\\src\"") == "C:\\src"
+    assert report_to_path("file://pc/C:/my%20code") == "C:\\my code"
+    assert report_to_path("file:///home/me") == ""
+    assert report_to_path("/home/me") == ""
+    assert report_to_path("\\\\server\\share") == ""
+    assert report_to_path("") == ""
+}
+
+test "shell integration leaves explicit commands alone" {
+    assert with_integration("powershell.exe -NoLogo").contains("-NoExit -Command")
+    assert with_integration("pwsh -Command ls") == "pwsh -Command ls"
+    assert with_integration("pwsh -File x.ps1") == "pwsh -File x.ps1"
+    assert with_integration("cmd.exe") == "cmd.exe"
+    assert program_stem("\"C:\\Program Files\\PowerShell\\7\\PWSH.EXE\" -NoLogo") == "pwsh"
+}
+
+test "the palette ranks word starts first" {
+    let hits = palette_matches("find")
+    assert hits.len() > 0 && hits[0].action == Action.Find
+    assert palette_matches("").len() == commands().len()
+    assert palette_matches("zzzz").len() == 0
+}
+
+test "command line" {
+    let a = parse_args(["--dir", "C:\\src", "-e", "git", "log", "--author", "A B"])
+    assert a.dir == "C:\\src" && a.command == "git log --author \"A B\"" && a.problem == ""
+    assert parse_args(["--what"]).problem == "unknown option --what"
+}
+
+priv fn cleared(text: str) -> bool { tail_of(std.bytes.of_str(text).view_of()).cleared }
+
+test "a clear with nothing drawn after it is an unfinished repaint" {
+    assert cleared("\x1b[2J")
+    assert cleared("some text\x1b[2J")
+    assert cleared("\x1b[?2026h\x1b[2J\x1b[?2026l")
+    assert cleared("\x1b[?1049h\x1b[H\x1b]0;vim\x07\r\n")
+    assert cleared("\x1b[2J\x1b]0;a title\x1b\\")
+    assert !cleared("\x1b[2J\x1b[Hhello")
+    assert !cleared("\x1b[H\x1b[K")
+    assert !cleared("\x1b[?25h")
+    assert !cleared("[2J")
+    assert !cleared("")
+}
+
+test "a repaint that leaves the bottom empty is noticed" {
+    assert tail_of(std.bytes.of_str("\x1b[Hrow\x1b[K\r\n\x1b[K\r\n\x1b[K\x1b[80C").view_of()).blank == 2
+    assert tail_of(std.bytes.of_str("a\r\nb\r\nc").view_of()).blank == 0
+}
+
+priv fn feed(mut p: Pane, text: str, ms: u64) -> bool needs { ghostty.Lib } {
+    let ready = p.take_output(std.bytes.of_str(text).view_of(), ms * 1_000_000)
+    p.sync(ms * 1_000_000)
+    ready
+}
+
+test "a half-finished repaint is never drawn, and a real clear still is" {
+    provide { ghostty.Lib } {
+        let c = default_config()
+        let term = ghostty.Terminal.open(ghostty.Options { cols: 20, rows: 3 }, c.colors)?
+        let p = Pane { id: 1, term, told: (20, 3), started_ns: 0 }
+        assert feed(mut p, "one\r\ntwo\r\nend", 1000)
+        assert p.screen.rows[2].text == "end"
+        // The clear arrives alone, then half of the repaint, then the rest.
+        assert !feed(mut p, "\x1b[2J", 1010)
+        assert p.screen.rows[0].text == "one"
+        assert !feed(mut p, "\x1b[HONE\r\n\x1b[K\r\n\x1b[K", 1015)
+        assert p.screen.rows[0].text == "one"
+        assert feed(mut p, "\x1b[2;1HTWO\r\nEND", 1025)
+        assert p.screen.rows[0].text == "ONE" && p.screen.rows[2].text == "END"
+        // Nothing follows this one, so it shows once its time is up.
+        assert !feed(mut p, "\x1b[2J", 1100)
+        assert p.wake_ns(1_100_000_000) == 1_134_000_000
+        p.sync(1_134_000_000)
+        assert p.screen.rows[0].text == ""
+        // The cursor survives a brief hide, but not a lasting one.
+        assert feed(mut p, "\x1b[H>", 1200) && p.screen.cursor is .Some(_)
+        assert !feed(mut p, "\x1b[?25l", 1300) && p.screen.cursor is .Some(_)
+        p.sync(1_320_000_000)
+        assert p.screen.cursor is .Some(_)
+        p.sync(1_400_000_000)
+        assert p.screen.cursor is .None
+        p.term.close()
+    }
+}
+
+test "folders of Windows paths" {
+    assert folder_of("C:\\Users\\me\\vampy.conf") == "C:\\Users\\me"
+    assert folder_of("C:/tools/vampy.exe") == "C:/tools"
+    assert folder_of("C:\\a/b") == "C:\\a"
+    assert folder_of("vampy.conf") == ""
+}
+
+test "long runs are not cut inside a ligature" {
+    assert cut_run("abcd => ef", 0, 6) == 5
+    assert cut_run("abcd => ef", 0, 7) == 7
+    assert cut_run("abcdefgh", 0, 4) == 4
+    assert cut_run("########", 0, 4) == 4
+    assert cut_run("--------+", 0, 4) == 8
+    assert cut_run("+-------+", 0, 4) == 1
+    assert cut_run("name ----", 0, 7) == 5
+    assert cut_run("ab!==c", 1, 3) == 1
+}

@@ -1,0 +1,173 @@
+/// Turns key presses, mouse events, pastes and focus changes into the bytes a program expects,
+/// honouring whatever keyboard and mouse protocols it has switched on.
+namespace ghostty
+
+@derive(Copy, Eq, Show)
+pub enum KeyAction { Release, Press, Repeat }
+
+pub const MOD_SHIFT: u16 = 1
+pub const MOD_CTRL: u16 = 2
+pub const MOD_ALT: u16 = 4
+pub const MOD_SUPER: u16 = 8
+
+/// The Windows view of a key event, used for `win32-input-mode`. Zero means unknown.
+@derive(Copy)
+pub struct Win32Key { pub vk: u16 = 0, pub scan: u16 = 0, pub extended: bool = false, pub ch: u16 = 0 }
+
+@derive(Copy)
+pub struct Key {
+    pub action: KeyAction = .Press
+    /// A `ghostty.KEY_*` physical key, or 0 when unidentified.
+    pub key: i32 = 0
+    pub mods: u16 = 0
+    /// Modifiers already spent producing the character (Shift for `A`, AltGr for `@`).
+    pub consumed: u16 = 0
+    /// The character produced, or 0.
+    pub cp: u32 = 0
+    /// The character the key gives with no modifiers, or 0.
+    pub unshifted: u32 = 0
+    pub win32: Win32Key = Win32Key {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum MouseAction { Press, Release, Motion }
+
+@derive(Copy, Eq, Show)
+pub enum MouseButton { None, Left, Right, Middle, WheelUp, WheelDown }
+
+/// Reusable encoder state, shared by every terminal in the app.
+pub struct Input {
+    priv key_enc: Handle
+    priv key_ev: Handle
+    priv mouse_enc: Handle
+    priv mouse_ev: Handle
+    /// Native memory the key event borrows its text from.
+    priv text: Addr
+    priv out: std.bytes.Bytes
+}
+
+priv const TEXT_CAP: u64 = 16
+
+pub fn Input.open() -> Input needs { Lib } fails { VtError } {
+    let ke: u64 = 0
+    check_vt(Lib.key_encoder_new(.None, mut ke))?
+    errdefer Lib.key_encoder_free(Handle { raw: ke })
+    let kv: u64 = 0
+    check_vt(Lib.key_event_new(.None, mut kv))?
+    errdefer Lib.key_event_free(Handle { raw: kv })
+    let me: u64 = 0
+    check_vt(Lib.mouse_encoder_new(.None, mut me))?
+    errdefer Lib.mouse_encoder_free(Handle { raw: me })
+    let mv: u64 = 0
+    check_vt(Lib.mouse_event_new(.None, mut mv))?
+    errdefer Lib.mouse_event_free(Handle { raw: mv })
+    let .Some(text) = Lib.alloc(.None, TEXT_CAP) else { fail VtError.OutOfMemory }
+    Input {
+        text
+        key_enc: Handle { raw: ke }
+        key_ev: Handle { raw: kv }
+        mouse_enc: Handle { raw: me }
+        mouse_ev: Handle { raw: mv }
+        out: std.bytes.Bytes.zeroed(256)
+    }
+}
+
+pub fn Input.close(move input: Input) needs { Lib } {
+    Lib.key_event_free(input.key_ev)
+    Lib.key_encoder_free(input.key_enc)
+    Lib.mouse_event_free(input.mouse_ev)
+    Lib.mouse_encoder_free(input.mouse_enc)
+    Lib.dealloc(.None, .Some(input.text), TEXT_CAP)
+}
+
+/// Appends the encoding of `k` to `into`. Appends nothing for keys the program did not ask for.
+pub fn Input.key(mut input: Input, term: Terminal, k: Key, mut into: std.bytes.Bytes) needs { Lib } {
+    let ev = input.key_ev
+    let _ = Lib.key_encoder_sync(input.key_enc, term.t)
+    let win32: [u8; 1] = [if term.mode(MODE_WIN32_INPUT) { 1 } else { 0 }]
+    let _ = Lib.key_encoder_set(input.key_enc, 9, win32[..])
+    let _ = Lib.key_set_action(ev, match k.action { .Release => 0, .Press => 1, .Repeat => 2 })
+    let _ = Lib.key_set_key(ev, k.key)
+    let _ = Lib.key_set_mods(ev, k.mods)
+    let _ = Lib.key_set_consumed(ev, k.consumed)
+    let _ = Lib.key_set_unshifted(ev, k.unshifted)
+    let _ = Lib.key_set_win32(ev, CWin32Key { vk: k.win32.vk, scan: k.win32.scan, extended: k.win32.extended, has_char: k.win32.ch != 0, ch: k.win32.ch })
+    let text = std.bytes.Bytes.with_capacity(4)
+    if k.cp >= 32 && k.cp != 127 { text.push_scalar(k.cp) }
+    if text.len() > 0 { Lib.copy_out(.Some(input.text), text.view_of(), text.len()) }
+    let _ = Lib.key_set_utf8(ev, CString { ptr: input.text.raw, len: text.len() })
+    let n: u64 = 0
+    let cap = input.out.len()
+    let code = {
+        let out: [u8] = input.out.slice_mut(0, cap)
+        Lib.key_encode(input.key_enc, ev, mut out, mut n)
+    }
+    if code == 0 && n <= cap { into.push_bytes(input.out.view_range(0, n)) }
+}
+
+/// `x`/`y` are pixels from the grid's top-left corner. `held` is whether any button is down.
+pub fn Input.mouse(mut input: Input, term: Terminal, action: MouseAction, button: MouseButton, mods: u16, x: f32, y: f32, held: bool, mut into: std.bytes.Bytes) needs { Lib } {
+    let _ = Lib.mouse_encoder_sync(input.mouse_enc, term.t)
+    let _ = Lib.mouse_encoder_size(input.mouse_enc, 3, CMouseSize {
+        screen_w: term.cols.to_u32() * term.cell_w
+        screen_h: term.rows.to_u32() * term.cell_h
+        cell_w: term.cell_w
+        cell_h: term.cell_h
+    })
+    let down: [u8; 1] = [if held { 1 } else { 0 }]
+    let _ = Lib.mouse_encoder_flag(input.mouse_enc, 4, down[..])
+    let dedupe: [u8; 1] = [1]
+    let _ = Lib.mouse_encoder_flag(input.mouse_enc, 5, dedupe[..])
+    let ev = input.mouse_ev
+    let _ = Lib.mouse_set_action(ev, match action { .Press => 0, .Release => 1, .Motion => 2 })
+    match button {
+        .None => { let _ = Lib.mouse_clear_button(ev) }
+        .Left => { let _ = Lib.mouse_set_button(ev, 1) }
+        .Right => { let _ = Lib.mouse_set_button(ev, 2) }
+        .Middle => { let _ = Lib.mouse_set_button(ev, 3) }
+        .WheelUp => { let _ = Lib.mouse_set_button(ev, 4) }
+        .WheelDown => { let _ = Lib.mouse_set_button(ev, 5) }
+    }
+    let _ = Lib.mouse_set_mods(ev, mods)
+    let _ = Lib.mouse_set_position(ev, x.to_bits().to_u64() | (y.to_bits().to_u64() << 32))
+    let n: u64 = 0
+    let cap = input.out.len()
+    let code = {
+        let out: [u8] = input.out.slice_mut(0, cap)
+        Lib.mouse_encode(input.mouse_enc, ev, mut out, mut n)
+    }
+    if code == 0 && n <= cap { into.push_bytes(input.out.view_range(0, n)) }
+}
+
+/// False when pasting `text` could run a command: it holds a newline or a control sequence.
+pub fn paste_is_safe(text: str) -> bool needs { Lib } { Lib.paste_is_safe(std.bytes.of_str(text).view_of()) }
+
+/// Encodes a paste, stripping control characters and bracketing it if the program supports that.
+pub fn Terminal.paste(term: Terminal, text: str, mut into: std.bytes.Bytes) needs { Lib } {
+    if text.len() == 0 { return }
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_str(text)
+    let cap = text.len() + 64
+    let start = into.len()
+    into.resize(start + cap, 0)
+    let n: u64 = 0
+    let len = data.len()
+    let code = {
+        let src: [u8] = data.slice_mut(0, len)
+        let out: [u8] = into.slice_mut(start, start + cap)
+        Lib.paste_encode(mut src, term.mode(MODE_BRACKETED_PASTE), mut out, cap, mut n)
+    }
+    into.truncate(if code == 0 && n <= cap { start + n } else { start })
+}
+
+/// Appends a focus report if the program enabled them.
+pub fn Terminal.focus(term: Terminal, gained: bool, mut into: std.bytes.Bytes) needs { Lib } {
+    if !term.mode(MODE_FOCUS) { return }
+    let buf = std.bytes.Bytes.zeroed(16)
+    let n: u64 = 0
+    let code = {
+        let out: [u8] = buf.slice_mut(0, 16)
+        Lib.focus_encode(if gained { 0 } else { 1 }, mut out, mut n)
+    }
+    if code == 0 && n <= 16 { into.push_bytes(buf.view_range(0, n)) }
+}

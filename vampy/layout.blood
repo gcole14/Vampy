@@ -1,0 +1,198 @@
+/// Split layout: a binary tree of panes per tab. Rectangles are whole device pixels, so dividers
+/// stay crisp and neighbouring panes always meet.
+namespace vampy
+
+@derive(Copy, Eq, Show)
+struct Area { x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0 }
+
+fn Area.has(a: Area, x: i32, y: i32) -> bool { x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h }
+
+@derive(Copy, Eq, Show)
+enum Dir { Left, Right, Up, Down }
+
+@derive(Copy)
+enum Node {
+    Leaf { pane: u32 }
+    /// `across`: the halves sit side by side. `share` is the first half's fraction.
+    Split { across: bool, share: f32, a: u32, b: u32 }
+}
+
+struct Tree {
+    priv nodes: Vec<Node>
+    priv root: u32
+}
+
+@derive(Copy)
+struct Placed { pane: u32, area: Area }
+
+/// A draggable gap. `area` is the gap, `whole` the split it divides.
+@derive(Copy)
+struct Divider { node: u32, across: bool, area: Area, whole: Area }
+
+fn Tree.one(pane: u32) -> Tree { Tree { nodes: [Node.Leaf { pane }], root: 0 } }
+
+fn Tree.panes(t: Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    t.collect(t.root, mut out)
+    out
+}
+
+priv fn Tree.collect(t: Tree, at: u32, mut out: Vec<u32>) {
+    match t.nodes[at.to_u64()] {
+        .Leaf { pane } => out.push(pane),
+        .Split { a, b, .. } => { t.collect(a, mut out); t.collect(b, mut out) }
+    }
+}
+
+priv fn Tree.find(t: Tree, pane: u32) -> Option<u32> {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i] is .Leaf { pane: p } && p == pane { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Splits `pane`, putting `fresh` to its right (`across`) or below it.
+fn Tree.split(mut t: Tree, pane: u32, fresh: u32, across: bool) {
+    let .Some(at) = t.find(pane) else { return }
+    let a = t.nodes.len().to_u32()
+    t.nodes.push(.Leaf { pane })
+    t.nodes.push(.Leaf { pane: fresh })
+    t.nodes[at.to_u64()] = .Split { across, share: 0.5, a, b: a + 1 }
+}
+
+/// Removes `pane`, giving its space to its sibling. Returns false when it was the last one.
+fn Tree.remove(mut t: Tree, pane: u32) -> bool {
+    let nodes: Vec<Node> = []
+    match t.copy_without(t.root, pane, mut nodes) {
+        .Some(root) => { t.nodes = nodes; t.root = root; true }
+        .None => false,
+    }
+}
+
+/// Rebuilds the subtree at `at` without `pane`, which also drops unreachable nodes.
+priv fn Tree.copy_without(t: Tree, at: u32, pane: u32, mut into: Vec<Node>) -> Option<u32> {
+    match t.nodes[at.to_u64()] {
+        .Leaf { pane: p } => {
+            if p == pane { return .None }
+            into.push(.Leaf { pane: p })
+            .Some(into.len().to_u32() - 1)
+        }
+        .Split { across, share, a, b } => {
+            match (t.copy_without(a, pane, mut into), t.copy_without(b, pane, mut into)) {
+                (.Some(x), .Some(y)) => {
+                    into.push(.Split { across, share, a: x, b: y })
+                    .Some(into.len().to_u32() - 1)
+                }
+                (.Some(x), .None) => .Some(x),
+                (.None, y) => y,
+            }
+        }
+    }
+}
+
+fn Tree.place(t: Tree, area: Area, gap: i32, mut panes: Vec<Placed>, mut dividers: Vec<Divider>) {
+    t.place_at(t.root, area, gap, mut panes, mut dividers)
+}
+
+priv fn Tree.place_at(t: Tree, at: u32, area: Area, gap: i32, mut panes: Vec<Placed>, mut dividers: Vec<Divider>) {
+    match t.nodes[at.to_u64()] {
+        .Leaf { pane } => panes.push(Placed { pane, area }),
+        .Split { across, share, a, b } => {
+            let room = (if across { area.w } else { area.h }) - gap
+            let first = std.num.clamp<i32>((room.to_f32() * share + 0.5).to_i32(), 0, std.num.max<i32>(room, 0))
+            let rest = std.num.max<i32>(room - first, 0)
+            let one = if across { Area { w: first, ..area } } else { Area { h: first, ..area } }
+            let two = if across { Area { x: area.x + first + gap, w: rest, ..area } } else { Area { y: area.y + first + gap, h: rest, ..area } }
+            let line = if across { Area { x: area.x + first, w: gap, ..area } } else { Area { y: area.y + first, h: gap, ..area } }
+            dividers.push(Divider { node: at, across, area: line, whole: area })
+            t.place_at(a, one, gap, mut panes, mut dividers)
+            t.place_at(b, two, gap, mut panes, mut dividers)
+        }
+    }
+}
+
+fn Tree.set_share(mut t: Tree, node: u32, share: f32) {
+    if t.nodes[node.to_u64()] is .Split { across, a, b, .. } {
+        t.nodes[node.to_u64()] = .Split { across, share: std.f32.clamp(share, 0.05, 0.95), a, b }
+    }
+}
+
+/// Gives every pane along a split the same room.
+fn Tree.equalize(mut t: Tree) {
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        if t.nodes[i] is .Split { across, a, b, .. } {
+            let x = t.span(a, across).to_f32()
+            let y = t.span(b, across).to_f32()
+            t.nodes[i] = .Split { across, share: x / (x + y), a, b }
+        }
+        i += 1
+    }
+}
+
+/// How many panes sit in a row along one axis.
+priv fn Tree.span(t: Tree, at: u32, across: bool) -> u32 {
+    match t.nodes[at.to_u64()] {
+        .Leaf { .. } => 1,
+        .Split { across: dir, a, b, .. } => {
+            let x = t.span(a, across)
+            let y = t.span(b, across)
+            if dir == across { x + y } else { std.num.max<u32>(x, y) }
+        }
+    }
+}
+
+/// Moves the nearest divider on `dir`'s axis by `step` pixels in that direction.
+fn Tree.nudge(mut t: Tree, pane: u32, dir: Dir, step: i32, dividers: Vec<Divider>) {
+    let across = dir == .Left || dir == .Right
+    let sign: i32 = if dir == .Right || dir == .Down { 1 } else { -1 }
+    let .Some(leaf) = t.find(pane) else { return }
+    // Dividers are listed outermost first, so the last one that holds the pane is the nearest.
+    let hit: Option<Divider> = .None
+    for d in dividers {
+        if d.across == across && t.holds(d.node, leaf) { hit = .Some(d) }
+    }
+    if hit is .Some(d) {
+        let room = std.num.max<i32>(if across { d.whole.w - d.area.w } else { d.whole.h - d.area.h }, 1)
+        let first = if across { d.area.x - d.whole.x } else { d.area.y - d.whole.y }
+        t.set_share(d.node, (first + sign * step).to_f32() / room.to_f32())
+    }
+}
+
+priv fn Tree.holds(t: Tree, at: u32, leaf: u32) -> bool {
+    if at == leaf { return true }
+    match t.nodes[at.to_u64()] {
+        .Leaf { .. } => false,
+        .Split { a, b, .. } => t.holds(a, leaf) || t.holds(b, leaf),
+    }
+}
+
+/// The pane reached by moving from `from` in a direction: the closest one that overlaps it.
+fn neighbour(panes: Vec<Placed>, from: u32, dir: Dir) -> Option<u32> {
+    let me = Area {}
+    for p in panes { if p.pane == from { me = p.area } }
+    let best: Option<u32> = .None
+    let best_gap: i32 = std.i32.MAX
+    let best_overlap: i32 = 0
+    for p in panes {
+        if p.pane == from { continue }
+        let a = p.area
+        let (gap, overlap) = match dir {
+            .Left => (me.x - (a.x + a.w), shared_span(me.y, me.h, a.y, a.h)),
+            .Right => (a.x - (me.x + me.w), shared_span(me.y, me.h, a.y, a.h)),
+            .Up => (me.y - (a.y + a.h), shared_span(me.x, me.w, a.x, a.w)),
+            .Down => (a.y - (me.y + me.h), shared_span(me.x, me.w, a.x, a.w)),
+        }
+        if gap < 0 || overlap <= 0 { continue }
+        if gap < best_gap || gap == best_gap && overlap > best_overlap {
+            best = .Some(p.pane)
+            best_gap = gap
+            best_overlap = overlap
+        }
+    }
+    best
+}
+
+priv fn shared_span(a: i32, an: i32, b: i32, bn: i32) -> i32 {
+    std.num.min<i32>(a + an, b + bn) - std.num.max<i32>(a, b)
+}

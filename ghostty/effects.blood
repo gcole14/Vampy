@@ -1,0 +1,123 @@
+/// Side effects a program asks for while its output is being parsed.
+///
+/// libghostty reports these through C callbacks that fire in the middle of `Terminal.write`. Each
+/// callback only records what happened in the terminal's `Effects`; the app acts on them afterwards
+/// with `Terminal.take_effects`, so no app code ever runs inside the parser.
+namespace ghostty
+
+/// Task progress reported with OSC 9;4.
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    None
+    Percent { value: u8 }
+    Failed { value: u8 }
+    Busy
+    Paused { value: u8 }
+}
+
+pub struct Notification { pub title: str, pub body: str }
+
+pub struct Effects {
+    /// Bytes to send back to the program (query replies). Must be delivered in order.
+    pub reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub bell: bool = false
+    pub title_changed: bool = false
+    pub pwd_changed: bool = false
+    /// The program asked to put this text on the clipboard (OSC 52 and friends).
+    pub clipboard: Option<str> = .None
+    pub notification: Option<Notification> = .None
+    pub progress: Option<Progress> = .None
+    /// A synchronized update (mode 2026) is in progress: keep showing the previous frame.
+    pub held: bool = false
+}
+
+/// Longest string accepted from a program for a title, notification or clipboard write.
+priv const MAX_CLIPBOARD: u64 = 8 * 1024 * 1024
+priv const MAX_LABEL: u64 = 4096
+
+priv fn read_string(s: CString, cap: u64) -> str needs { Lib } {
+    let n = if s.len > cap { cap } else { s.len }
+    if n == 0 || s.ptr == 0 { return "" }
+    let bytes = std.bytes.Bytes.zeroed(n)
+    {
+        let into: [u8] = bytes.slice_mut(0, n)
+        Lib.copy_bytes(mut into, addr_of_raw(s.ptr), n)
+    }
+    bytes.into_str_lossy()
+}
+
+@c_fn("vampy_vt_write_pty")
+pub fn on_write_pty(_t: u64, user: u64, data: [u8]) {
+    let fx = std.hot.box_take<Effects>(user)
+    fx.reply.push_bytes(data)
+    std.hot.box_put<Effects>(user, move fx)
+}
+
+@c_fn("vampy_vt_bell")
+pub fn on_bell(_t: u64, user: u64) {
+    let fx = std.hot.box_take<Effects>(user)
+    fx.bell = true
+    std.hot.box_put<Effects>(user, move fx)
+}
+
+@c_fn("vampy_vt_title")
+pub fn on_title(_t: u64, user: u64) {
+    let fx = std.hot.box_take<Effects>(user)
+    fx.title_changed = true
+    std.hot.box_put<Effects>(user, move fx)
+}
+
+@c_fn("vampy_vt_pwd")
+pub fn on_pwd(_t: u64, user: u64) {
+    let fx = std.hot.box_take<Effects>(user)
+    fx.pwd_changed = true
+    std.hot.box_put<Effects>(user, move fx)
+}
+
+@c_fn("vampy_vt_hold")
+pub fn on_hold(_t: u64, user: u64, held: bool) {
+    let fx = std.hot.box_take<Effects>(user)
+    fx.held = held
+    std.hot.box_put<Effects>(user, move fx)
+}
+
+@c_fn("vampy_vt_notify")
+pub fn on_notify(_t: u64, user: u64, n: CNotification) needs { Lib } {
+    let title = read_string(n.title, MAX_LABEL)
+    let body = read_string(n.body, MAX_LABEL)
+    let fx = std.hot.box_take<Effects>(user)
+    fx.notification = .Some(Notification { title, body })
+    std.hot.box_put<Effects>(user, move fx)
+}
+
+@c_fn("vampy_vt_progress")
+pub fn on_progress(_t: u64, user: u64, p: CProgress) {
+    let value: u8 = if p.progress < 0 { 0 } else if p.progress > 100 { 100 } else { p.progress.to_u8() }
+    let fx = std.hot.box_take<Effects>(user)
+    fx.progress = .Some(match p.state {
+        1 => .Percent { value },
+        2 => .Failed { value },
+        3 => .Busy,
+        4 => .Paused { value },
+        _ => .None,
+    })
+    std.hot.box_put<Effects>(user, move fx)
+}
+
+/// Accepts the first plain-text representation. Returning without calling the reply function
+/// denies the write, which only matters to protocols that acknowledge writes (OSC 5522).
+@c_fn("vampy_vt_clipboard")
+pub fn on_clipboard(_t: u64, user: u64, w: CClipboardWrite) needs { Lib } {
+    for i in 0..w.contents_len {
+        let item = CClipboardContent { mime: CString {}, data: CString {} }
+        Lib.copy_contents(mut item, addr_of_raw(w.contents + i * 32), 32)
+        let mime = read_string(item.mime, 128)
+        if item.data.len <= MAX_CLIPBOARD && (mime == "" || mime.starts_with("text/plain")) {
+            let text = read_string(item.data, MAX_CLIPBOARD)
+            let fx = std.hot.box_take<Effects>(user)
+            fx.clipboard = .Some(text)
+            std.hot.box_put<Effects>(user, move fx)
+            return
+        }
+    }
+}

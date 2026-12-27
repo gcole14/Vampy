@@ -1,0 +1,137 @@
+namespace vampy
+
+/// Runs `command` in a pseudoconsole and returns its whole text and exit code. When its output pauses,
+/// the terminal and the console are resized to the next of `sizes`; after the last, `input` is typed.
+priv fn run_child(command: str, sizes: Vec<(u16, u16)>, input: str) -> (str, u32) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ghostty.VtError } {
+    let sh = ui.Window.open(200.0, 100.0, "t", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+    let io = Io.open()?
+    let port = io.port
+    let base = io.base
+    let host = sh.host_handle()
+    let ansi: [ghostty.Rgb; 16] = [ghostty.Rgb { r: 0, g: 0, b: 0 }; 16]
+    let white = ghostty.Rgb { r: 255, g: 255, b: 255 }
+    let term = ghostty.Terminal.open(ghostty.Options { cols: 60, rows: 10 }, ghostty.Colors { foreground: white, background: ansi[0], cursor: .None, ansi })?
+    let code: u32 = 9999
+    let child = Child.spawn(io, 7, Launch { command: command.clone(), cols: 60, rows: 10 })?
+    let .Some(block) = io.take_block(.Read { pane: 7 }) else { fail std.sys.io(std.sys.IoKind.NotFound, "block") }
+    assert io.read(child.output, block)
+    scope {
+        let worker = fork { io_forward(port, base, host) }
+        let step: u64 = 0
+        let ev = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+        let deadline = std.sys.Clock.now() + 8_000_000_000
+        let exited = false
+        let eof = false
+        let bytes = std.bytes.Bytes.new()
+        while !(exited && eof) && std.sys.Clock.now() < deadline {
+            let n = {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
+                sh.poll(250, mut into)
+            }
+            if n == 0 && step <= sizes.len() {
+                if step < sizes.len() {
+                    let (cols, rows) = sizes[step]
+                    assert term.resize(cols, rows, 8, 16)
+                    child.resize(cols, rows)
+                } else if input.len() > 0 { let _ = io.write(7, child.input, std.bytes.of_str(input).view_of()) }
+                step += 1
+            }
+            for i in 0..n {
+                let e = ev.get(i)
+                if e.kind == EV_IO {
+                    let b = e.a.to_u32()
+                    match io.op(b) {
+                        .Read { .. } => {
+                            if e.mods != 0 || e.b == 0 { eof = true; io.release(b); continue }
+                            io.take_bytes(b, e.b.to_u64(), mut bytes)
+                            term.write(bytes.view_of())
+                            let fx = term.take_effects()
+                            if fx.reply.len() > 0 { let _ = io.write(7, child.input, fx.reply.view_of()) }
+                            if !io.read(child.output, b) { eof = true }
+                        }
+                        .Write { .. } => io.release(b),
+                        _ => {}
+                    }
+                } else if e.kind == EV_JOB && e.b.to_u32() == child.pid && (e.mods == JOB_EXIT_PROCESS || e.mods == JOB_ABNORMAL_EXIT) {
+                    exited = true
+                    code = child.exit_code()
+                }
+            }
+        }
+        io.shut_down()
+        std.tasks.Task.join_ok(move worker)
+    }
+    child.close()
+    term.select_all()
+    let text = term.selected_text() ?? ""
+    term.close()
+    sh.close()
+    (text, code)
+}
+
+test "runs a console program and reports its exit code" {
+    provide { Win, ui.WindowHost, ghostty.Lib, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (text, code) = run_child("cmd.exe /c \"echo from-the-pty& exit 7\"", [], "")?
+        assert text.contains("from-the-pty")
+        assert code == 7
+    }
+}
+
+test "delivers typed input" {
+    provide { Win, ui.WindowHost, ghostty.Lib, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (text, code) = run_child("cmd.exe /q /k \"prompt $$g\"", [], "echo typed-%OS%\r\nexit 3\r\n")?
+        assert text.contains("typed-Windows_NT")
+        assert code == 3
+    }
+}
+
+test "resizing never loses or repeats output" {
+    provide { Win, ui.WindowHost, ghostty.Lib, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let sizes: Vec<(u16, u16)> = [(60, 20), (60, 6), (25, 6), (25, 14), (100, 14), (40, 5), (60, 10)]
+        let (text, code) = run_child("cmd.exe /q /k \"prompt $$g& for /l %i in (1,1,40) do @echo row-%i-abcdefghijklmnopqrstuvwxyz-end\"", sizes, "exit 5\r\n")?
+        assert code == 5
+        let at: u64 = 0
+        for i in 1..41 {
+            let line = "row-${i}-abcdefghijklmnopqrstuvwxyz-end"
+            let rest = text[at..]
+            assert rest.contains(line)
+            at += (rest.find(line) ?? 0) + line.len()
+            assert !text[at..].contains(line)
+        }
+    }
+}
+
+test "finds the program in a command line" {
+    assert first_word("pwsh -NoLogo") == "pwsh"
+    assert first_word("  \"C:\\Program Files\\x.exe\" -a") == "C:\\Program Files\\x.exe"
+    assert first_word("cmd") == "cmd"
+}
+
+test "the config file is created along with its folder" {
+    provide { Win, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = "${std.sys.Env.var_non_empty("TEMP") ?? "."}\\vampy-test-${std.sys.Clock.now()}"
+        let path = "${dir}\\deep\\vampy.conf"
+        create_config(path)?
+        assert is_dir("${dir}\\deep")
+        assert std.sys.Fs.read_text(path)? == CONFIG_TEMPLATE
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove("${dir}\\deep")?
+        std.sys.Fs.remove(dir)?
+    }
+}
+
+test "the built-in font loads in all four styles and fits the grid" {
+    provide { Win, ui.WindowHost } {
+        let sh = ui.Window.open(200.0, 100.0, "t", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+        // Tests run from the workspace or from the package.
+        let home = if is_dir("vampy\\assets") { "vampy\\assets" } else { "assets" }
+        let fonts = load_fonts(mut sh, "", home)
+        assert fonts.found
+        assert fonts.faces == [16, 17, 18, 19]
+        // OpenMono is exactly 0.6 em wide. The fonts that stand in for it are not.
+        for f in fonts.faces { assert (sh.measure_text("MMMMMMMMMM", 50.0, f, "") - 300.0).abs() < 0.5 }
+        assert load_fonts(mut sh, "OpenMono", home).found
+        assert !load_fonts(mut sh, "No Such Font", home).found
+        sh.close()
+    }
+}

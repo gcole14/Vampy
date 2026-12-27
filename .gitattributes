@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.dll binary
+*.lib binary
+*.ico binary
+*.png binary
+*.ttf binary
+# Third-party licence texts, kept byte for byte
+vampy/assets/fonts/** -text
+ghostty/vendor/** -text

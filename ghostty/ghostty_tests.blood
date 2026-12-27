@@ -1,0 +1,194 @@
+namespace ghostty
+
+priv fn plain_colors() -> Colors {
+    let c = Rgb { r: 1, g: 2, b: 3 }
+    let ansi: [Rgb; 16] = [c; 16]
+    ansi[1] = Rgb { r: 220, g: 31, b: 58 }
+    Colors { foreground: Rgb { r: 242, g: 242, b: 242 }, background: Rgb { r: 10, g: 10, b: 10 }, cursor: .None, ansi }
+}
+
+priv fn feed(term: Terminal, s: str) needs { Lib } { term.write(std.bytes.of_str(s).view_of()) }
+
+priv fn reply_text(fx: Effects) -> str {
+    std.text.from_utf8_lossy(fx.reply.view_of())
+}
+
+test "parses text, styles and colours into runs" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 20, rows: 4 }, plain_colors())?
+        let s = Screen {}
+        feed(term, "hi \x1b[1;31mred\x1b[0m\r\n\x1b[4:3munder\x1b[0m \x1b[7mx")
+        assert term.sync(mut s)
+        assert s.cols == 20 && s.rows.len() == 4
+        assert s.rows[0].runs.len() == 2
+        assert s.rows[0].runs[1].color == Rgb { r: 220, g: 31, b: 58 }
+        assert s.rows[0].runs[1].style == BOLD
+        assert s.rows[0].runs[1].col == 3
+        assert s.rows[1].rules.len() == 1
+        assert s.rows[1].rules[0].kind == RuleKind.Curly
+        assert s.rows[1].rules[0].cols == 5
+        assert s.rows[1].fills.len() == 1
+        assert s.rows[1].fills[0].color == s.foreground
+        assert !term.sync(mut s)
+        term.close()
+    }
+}
+
+test "wide characters take exactly two cells" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 9, rows: 4 }, plain_colors())?
+        let s = Screen {}
+        // The third one does not fit on the first row, which leaves a gap at its end.
+        feed(term, "|日|本|xx語|")
+        assert term.sync(mut s)
+        let at: Vec<u16> = []
+        for r in s.rows[0].runs { at.push(r.col) }
+        assert at == [0, 1, 3, 4, 6]
+        assert s.rows[0].runs[1].cols == 2
+        assert s.rows[1].runs[0].col == 0 && s.rows[1].runs[0].cols == 2
+        assert s.rows[1].runs[1].col == 2
+        term.close()
+    }
+}
+
+test "rebuilds only changed rows" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 20, rows: 10 }, plain_colors())?
+        let s = Screen {}
+        let _ = term.sync(mut s)
+        let before = s.rebuilt
+        feed(term, "\x1b[5;1Hx")
+        assert term.sync(mut s)
+        assert s.rebuilt - before <= 2
+        term.close()
+    }
+}
+
+test "answers queries through the reply buffer" {
+    provide { Lib } {
+        let term = Terminal.open(Options {}, plain_colors())?
+        feed(term, "ab\x1b[6n")
+        assert reply_text(term.take_effects()) == "\x1b[1;3R"
+        assert term.take_effects().reply.len() == 0
+        term.close()
+    }
+}
+
+test "records title, bell, clipboard, progress and notification" {
+    provide { Lib } {
+        let term = Terminal.open(Options {}, plain_colors())?
+        feed(term, "\x1b]2;my title\x07\x07\x1b]52;c;aGVsbG8=\x07\x1b]9;4;1;40\x07\x1b]777;notify;T;B\x07")
+        let fx = term.take_effects()
+        assert fx.title_changed && fx.bell
+        assert term.title() == "my title"
+        assert fx.clipboard is .Some(c) && c == "hello"
+        assert fx.progress is .Some(p) && p == Progress.Percent { value: 40 }
+        assert fx.notification is .Some(n) && n.title == "T" && n.body == "B"
+        term.close()
+    }
+}
+
+test "encodes keys for legacy, kitty and win32 modes" {
+    provide { Lib } {
+        let term = Terminal.open(Options {}, plain_colors())?
+        let input = Input.open()?
+        let out = std.bytes.Bytes.new()
+        input.key(term, Key { key: KEY_UP }, mut out)
+        assert out.to_str()? == "\x1b[A"
+        out.clear()
+        input.key(term, Key { key: KEY_C, mods: MOD_CTRL, unshifted: 'c' }, mut out)
+        assert out.to_str()? == "\x03"
+        out.clear()
+        input.key(term, Key { key: KEY_A, mods: MOD_SHIFT, consumed: MOD_SHIFT, cp: 'A', unshifted: 'a' }, mut out)
+        assert out.to_str()? == "A"
+        out.clear()
+        feed(term, "\x1b[>1u")
+        input.key(term, Key { key: KEY_ENTER, mods: MOD_SHIFT }, mut out)
+        assert out.to_str()? == "\x1b[13;2u"
+        out.clear()
+        feed(term, "\x1b[<u\x1b[?9001h")
+        input.key(term, Key { key: KEY_A, cp: 'a', unshifted: 'a', win32: Win32Key { vk: 65, scan: 30, ch: 97 } }, mut out)
+        assert out.to_str()? == "\x1b[65;30;97;1;0;1_"
+        input.close()
+        term.close()
+    }
+}
+
+test "encodes sgr mouse and bracketed paste" {
+    provide { Lib } {
+        let term = Terminal.open(Options {}, plain_colors())?
+        assert term.resize(80, 24, 10, 20)
+        let input = Input.open()?
+        let out = std.bytes.Bytes.new()
+        input.mouse(term, .Press, .Left, 0, 25.0, 45.0, true, mut out)
+        assert out.len() == 0
+        feed(term, "\x1b[?1000h\x1b[?1006h\x1b[?2004h")
+        assert term.mouse_tracking()
+        input.mouse(term, .Press, .Left, 0, 25.0, 45.0, true, mut out)
+        assert out.to_str()? == "\x1b[<0;3;3M"
+        out.clear()
+        term.paste("a\nb", mut out)
+        assert out.to_str()? == "\x1b[200~a\nb\x1b[201~"
+        assert !paste_is_safe("a\nb")
+        assert paste_is_safe("ab")
+        input.close()
+        term.close()
+    }
+}
+
+test "drag selects text and double click selects a word" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 20, rows: 4 }, plain_colors())?
+        assert term.resize(20, 4, 10, 20)
+        feed(term, "hello brave world")
+        term.select_press(Pointer { x: 1.0, y: 5.0, col: 0, row: 0, t_ns: 1_000_000_000 })
+        term.select_drag(Pointer { x: 48.0, y: 5.0, col: 4, row: 0 })
+        term.select_release(Pointer { x: 48.0, y: 5.0, col: 4, row: 0 })
+        assert term.selected_text() is .Some(t) && t == "hello"
+        let s = Screen {}
+        let _ = term.sync(mut s)
+        assert s.rows[0].selected is .Some(r) && r.0 == 0 && r.1 == 5
+        let at = Pointer { x: 75.0, y: 5.0, col: 7, row: 0, t_ns: 9_000_000_000 }
+        term.select_press(at)
+        term.select_release(at)
+        term.select_press(Pointer { t_ns: 9_100_000_000, ..at })
+        assert term.selected_text() is .Some(w) && w == "brave"
+        term.clear_selection()
+        assert !term.has_selection()
+        term.close()
+    }
+}
+
+test "finds matches in scrollback" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 20, rows: 4 }, plain_colors())?
+        for i in 0..50 { feed(term, "line ${i}\r\n") }
+        let f = Find.open(term)?
+        f.query("line 1")
+        assert f.total() == 11
+        f.step(true)
+        assert f.index() is .Some(i) && i == 0
+        assert f.visible(term).len() >= 1
+        f.close()
+        let bar = term.scrollbar()
+        assert bar.total > bar.len
+        term.scroll(.Top)
+        assert !term.at_bottom()
+        term.scroll(.Bottom)
+        assert term.at_bottom()
+        term.close()
+    }
+}
+
+test "combining marks and joined emoji stay whole" {
+    provide { Lib } {
+        let term = Terminal.open(Options { cols: 20, rows: 2 }, plain_colors())?
+        feed(term, "c\u{327}\u{30c}|\u{1f469}\u{200d}\u{1f4bb}|\u{1f1ef}\u{1f1f5}|")
+        let s = Screen {}
+        let _ = term.sync(mut s)
+        assert s.rows[0].text == "c\u{327}\u{30c}|\u{1f469}\u{200d}\u{1f4bb}|\u{1f1ef}\u{1f1f5}|"
+        assert s.rows[0].runs[2].cols == 2
+        assert s.rows[0].runs[4].cols == 2
+        term.close()
+    }
+}

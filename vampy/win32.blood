@@ -1,0 +1,137 @@
+/// The handful of Win32 calls Vampy makes itself. Windowing, drawing and text come from `ui`.
+namespace vampy
+
+/// A non-null native address or handle.
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct WinU32 { value: u32 }
+
+@derive(Copy)
+@repr(C)
+priv struct ProcessInfo { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: u32 = 0 }
+
+/// Shareable: completion ports, pipes and `blood_ui_post_event` are all safe from any thread.
+pub shareable extern service Win {
+    priv fn last_error() -> u32 = "GetLastError"
+    priv fn set_last_error(code: u32) = "SetLastError"
+    priv fn close_handle(h: u64) -> i32 = "CloseHandle"
+    priv fn current_pid() -> u32 = "GetCurrentProcessId"
+    priv fn virtual_alloc(at: Option<WinPtr>, size: u64, kind: u32, protect: u32) -> Option<WinPtr> = "VirtualAlloc"
+    priv fn copy_in(@ptr mut into: [u8], from: Option<WinPtr>, len: u64) = "RtlMoveMemory"
+    priv fn copy_out(to: Option<WinPtr>, @ptr from: [u8], len: u64) = "RtlMoveMemory"
+    priv fn put_words(to: Option<WinPtr>, @ptr from: [u64], len: u64) = "RtlMoveMemory"
+
+    priv fn create_iocp(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort"
+    priv fn wait_iocp(port: u64, mut bytes: u32, mut key: u64, mut overlapped: u64, wait_ms: u32) -> i32 = "GetQueuedCompletionStatus"
+    priv fn post_iocp(port: u64, bytes: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus"
+    priv fn read_file(h: Option<WinPtr>, buf: Option<WinPtr>, len: u32, mut got: Option<WinU32>, overlapped: Option<WinPtr>) -> i32 = "ReadFile"
+    priv fn write_file(h: Option<WinPtr>, buf: Option<WinPtr>, len: u32, mut put: Option<WinU32>, overlapped: Option<WinPtr>) -> i32 = "WriteFile"
+    priv fn watch_dir(dir: u64, buf: Option<WinPtr>, len: u32, subtree: i32, filter: u32, mut got: u32, overlapped: Option<WinPtr>, done: Option<WinPtr>) -> i32 = "ReadDirectoryChangesW"
+
+    priv fn create_named_pipe(@ptr name: [u16], open_mode: u32, pipe_mode: u32, instances: u32, out_size: u32, in_size: u32, timeout: u32, security: Option<WinPtr>) -> u64 = "CreateNamedPipeW"
+    priv fn create_file(@ptr path: [u16], access: u32, share: u32, security: Option<WinPtr>, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    priv fn create_pseudo_console(size: u32, input: u64, output: u64, flags: u32, mut out: u64) -> i32 = "CreatePseudoConsole"
+    priv fn resize_pseudo_console(pc: u64, size: u32) -> i32 = "ResizePseudoConsole"
+    priv fn close_pseudo_console(pc: u64) = "ClosePseudoConsole"
+
+    priv fn init_attrs(list: Option<WinPtr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList"
+    priv fn update_attr(list: Option<WinPtr>, flags: u32, attr: u64, value: Option<WinPtr>, len: u64, prev: Option<WinPtr>, ret: Option<WinPtr>) -> i32 = "UpdateProcThreadAttribute"
+    priv fn delete_attrs(list: Option<WinPtr>) = "DeleteProcThreadAttributeList"
+    priv fn process_heap() -> u64 = "GetProcessHeap"
+    priv fn heap_alloc(heap: u64, flags: u32, len: u64) -> Option<WinPtr> = "HeapAlloc"
+    priv fn heap_free(heap: u64, flags: u32, p: Option<WinPtr>) -> i32 = "HeapFree"
+    priv fn create_job(security: Option<WinPtr>, name: Option<WinPtr>) -> u64 = "CreateJobObjectW"
+    priv fn set_job(job: u64, class: u32, @ptr info: [u64], len: u32) -> i32 = "SetInformationJobObject"
+    priv fn assign_job(job: u64, process: u64) -> i32 = "AssignProcessToJobObject"
+    priv fn create_process(
+        @ptr app: Option<[u16]>,
+        @ptr mut cmd: [u16],
+        process_security: Option<WinPtr>,
+        thread_security: Option<WinPtr>,
+        inherit: i32,
+        flags: u32,
+        @ptr env: Option<[u16]>,
+        @ptr cwd: Option<[u16]>,
+        @ptr startup: [u64],
+        mut info: ProcessInfo,
+    ) -> i32 = "CreateProcessW"
+    priv fn resume_thread(h: u64) -> u32 = "ResumeThread"
+    priv fn terminate_process(h: Option<WinPtr>, code: u32) -> i32 = "TerminateProcess"
+    priv fn exit_code(h: u64, mut code: u32) -> i32 = "GetExitCodeProcess"
+    priv fn file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+
+    // user32 and shell32
+    priv fn vk_scan(ch: u16) -> i16 = "VkKeyScanW"
+    priv fn map_vk(code: u32, kind: u32) -> u32 = "MapVirtualKeyW"
+    priv fn key_state(vk: i32) -> i16 = "GetKeyState"
+    priv fn message_box(owner: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    priv fn message_beep(kind: u32) -> i32 = "MessageBeep"
+    priv fn shell_execute(owner: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: Option<[u16]>, @ptr dir: Option<[u16]>, show: i32) -> u64 = "ShellExecuteW"
+
+    // The `ui` host
+    priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+    priv fn hwnd_for_host(host: u64) -> Option<WinPtr> = "ui_win_hwnd_for_host"
+    /// `keep` lists [x, y, w, h] rectangles inside the title bar that take clicks instead of dragging.
+    priv fn set_titlebar(hwnd: Option<WinPtr>, height: f32, flags: u32, @ptr keep: [f32], count: u32) -> u32 = "blood_win_set_titlebar"
+    @c_symbol("vampy_live_cb")
+    priv fn live_cb() -> std.ffi.CFn<ui.LiveEventCAbi>
+}
+
+priv fn win_ptr(raw: u64) -> Option<WinPtr> {
+    if raw == 0 { .None } else { .Some(WinPtr { raw }) }
+}
+
+priv fn win_valid(h: u64) -> bool { h != 0 && h != std.u64.MAX }
+
+priv fn win_close(h: u64) needs { Win } {
+    if win_valid(h) { let _ = Win.close_handle(h) }
+}
+
+priv const ATTR_DIRECTORY: u32 = 0x10
+
+/// `.None` when nothing exists at `path`, else whether it is a directory.
+priv fn win_path_kind(path: str) -> Option<bool> needs { Win } {
+    if path.len() == 0 { return .None }
+    let wide = std.sys.utf8_to_utf16_nul(path)
+    let a = Win.file_attributes(wide.view_of())
+    if a == std.u32.MAX { .None } else { .Some((a & ATTR_DIRECTORY) != 0) }
+}
+
+/// Vampy has no console, so a failure to start is shown in a message box.
+fn fatal(text: str) needs { Win } {
+    let t = std.sys.utf8_to_utf16_nul(text)
+    let title = std.sys.utf8_to_utf16_nul("Vampy could not start")
+    let _ = Win.message_box(0, t.view_of(), title.view_of(), 0x10)
+}
+
+fn is_dir(path: str) -> bool needs { Win } { win_path_kind(path) is .Some(d) && d }
+fn is_file(path: str) -> bool needs { Win } { win_path_kind(path) is .Some(d) && !d }
+
+/// Starts another copy of Vampy in `dir`.
+fn open_window(dir: str) -> bool needs { Win, std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.len() == 0 { return false }
+    let verb = std.sys.utf8_to_utf16_nul("open")
+    let file = std.sys.utf8_to_utf16_nul(exe)
+    let cwd = std.sys.utf8_to_utf16_nul(dir)
+    let at: Option<[u16]> = if dir.len() > 0 { .Some(cwd.view_of()) } else { .None }
+    Win.shell_execute(0, verb.view_of(), file.view_of(), .None, at, 1) > 32
+}
+
+/// Opens a file or an http(s) link with its default app. Other URL schemes are refused, because
+/// link text comes from whatever is printing to the terminal.
+fn open_external(target: str) -> bool needs { Win } {
+    if !(target.starts_with("https://") || target.starts_with("http://") || is_file(target) && is_text_file(target)) { return false }
+    let verb = std.sys.utf8_to_utf16_nul("open")
+    let file = std.sys.utf8_to_utf16_nul(target)
+    Win.shell_execute(0, verb.view_of(), file.view_of(), .None, .None, 1) > 32
+}
+
+priv fn is_text_file(path: str) -> bool {
+    let p = std.text.lower(path)
+    p.ends_with(".conf") || p.ends_with(".txt")
+}

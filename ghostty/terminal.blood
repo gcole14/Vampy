@@ -1,0 +1,320 @@
+namespace ghostty
+
+/// Colours a terminal starts with. Programs may change them at runtime with OSC sequences.
+pub struct Colors {
+    pub foreground: Rgb
+    pub background: Rgb
+    pub cursor: Option<Rgb>
+    /// The 16 ANSI colours; the remaining 240 are the standard xterm cube and greys.
+    pub ansi: [Rgb; 16]
+}
+
+@derive(Copy, Eq, Show)
+pub enum CursorShape { Bar, Block, Underline, Hollow }
+
+pub struct Options {
+    pub cols: u16 = 80
+    pub rows: u16 = 24
+    pub scrollback_bytes: u64 = 33_554_432
+    pub cursor: CursorShape = .Block
+    pub cursor_blink: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Scroll { Top, Bottom, Lines(i64), Row(u64), Prompt(i64) }
+
+@derive(Copy, Eq, Show)
+pub struct Scrollbar { pub total: u64, pub offset: u64, pub len: u64 }
+
+@derive(Show)
+pub enum VtError { OutOfMemory, Rejected { code: i32 } }
+
+/// Longest text of a single cell that is drawn whole. A joined family emoji takes 25 bytes.
+priv const CLUSTER_BYTES: u64 = 128
+
+/// One emulated terminal plus the render state and selection gesture attached to it.
+/// Call `Terminal.close` exactly once.
+pub struct Terminal {
+    priv t: Handle
+    priv state: Handle
+    priv rows_it: Handle
+    priv cells_it: Handle
+    priv gesture: Handle
+    priv press: Handle
+    priv drag: Handle
+    priv release: Handle
+    priv tick: Handle
+    /// Room for the text of one cell.
+    priv cluster: Addr
+    priv fx: u64
+    pub cols: u16
+    pub rows: u16
+    pub cell_w: u32 = 8
+    pub cell_h: u32 = 16
+}
+
+// GhosttyTerminalOption
+priv const OPT_USERDATA: i32 = 1
+priv const OPT_WRITE_PTY: i32 = 2
+priv const OPT_BELL: i32 = 3
+priv const OPT_TITLE_CHANGED: i32 = 6
+priv const OPT_FOREGROUND: i32 = 12
+priv const OPT_BACKGROUND: i32 = 13
+priv const OPT_CURSOR: i32 = 14
+priv const OPT_PALETTE: i32 = 15
+priv const OPT_KITTY_IMAGES: i32 = 16
+priv const OPT_SELECTION: i32 = 22
+priv const OPT_CURSOR_STYLE: i32 = 23
+priv const OPT_CURSOR_BLINK: i32 = 24
+priv const OPT_PWD_CHANGED: i32 = 26
+priv const OPT_CLIPBOARD_WRITE: i32 = 27
+priv const OPT_SCROLLBACK_BYTES: i32 = 28
+priv const OPT_NOTIFICATION: i32 = 30
+priv const OPT_PROGRESS: i32 = 31
+priv const OPT_MODE_DEFAULT: i32 = 34
+priv const OPT_RESIZE_PULL: i32 = 41
+priv const OPT_RENDER_HOLD: i32 = 42
+
+// GhosttyTerminalData
+priv const DATA_SCREEN: i32 = 6
+priv const DATA_SCROLLBAR: i32 = 9
+priv const DATA_MOUSE_TRACKING: i32 = 11
+priv const DATA_TITLE: i32 = 12
+priv const DATA_PWD: i32 = 13
+priv const DATA_SELECTION: i32 = 31
+priv const DATA_MODE: i32 = 37
+
+/// DEC private modes the app needs to know about.
+pub const MODE_CURSOR: u16 = 25
+pub const MODE_ALT_SCROLL: u16 = 1007
+pub const MODE_FOCUS: u16 = 1004
+pub const MODE_BRACKETED_PASTE: u16 = 2004
+priv const MODE_GRAPHEMES: u16 = 2027
+pub const MODE_WIN32_INPUT: u16 = 9001
+
+priv fn check_vt(code: i32) fails { VtError } {
+    if code == -1 { fail VtError.OutOfMemory }
+    if code != 0 { fail VtError.Rejected { code } }
+}
+
+priv fn cursor_code(c: CursorShape) -> i32 {
+    match c { .Bar => 0, .Block => 1, .Underline => 2, .Hollow => 3 }
+}
+
+/// The xterm 256-colour table with `ansi` in the first sixteen places.
+pub fn palette_256(ansi: [Rgb; 16]) -> [Rgb; 256] {
+    let out: [Rgb; 256] = [Rgb { r: 0, g: 0, b: 0 }; 256]
+    for i in 0..16 { out[i] = ansi[i] }
+    let level: [u8; 6] = [0, 95, 135, 175, 215, 255]
+    for i in 0..216 {
+        out[16 + i] = Rgb { r: level[i / 36], g: level[(i / 6) % 6], b: level[i % 6] }
+    }
+    for i in 0..24 {
+        let v: u8 = (8 + i * 10).to_u8()
+        out[232 + i] = Rgb { r: v, g: v, b: v }
+    }
+    out
+}
+
+pub fn Terminal.open(opts: Options, colors: Colors) -> Terminal needs { Lib } fails { VtError } {
+    let raw: u64 = 0
+    check_vt(Lib.terminal_new(.None, mut raw, opts.cols, opts.rows))?
+    let t = Handle { raw }
+    errdefer Lib.terminal_free(t)
+    let state: u64 = 0
+    check_vt(Lib.state_new(.None, mut state))?
+    errdefer Lib.state_free(Handle { raw: state })
+    let rows_it: u64 = 0
+    check_vt(Lib.rows_new(.None, mut rows_it))?
+    errdefer Lib.rows_free(Handle { raw: rows_it })
+    let cells_it: u64 = 0
+    check_vt(Lib.cells_new(.None, mut cells_it))?
+    errdefer Lib.cells_free(Handle { raw: cells_it })
+    let gesture: u64 = 0
+    check_vt(Lib.gesture_new(.None, mut gesture))?
+    errdefer Lib.gesture_free(Handle { raw: gesture }, t)
+    let press: u64 = 0
+    check_vt(Lib.gesture_event_new(.None, mut press, 0))?
+    errdefer Lib.gesture_event_free(Handle { raw: press })
+    let release: u64 = 0
+    check_vt(Lib.gesture_event_new(.None, mut release, 1))?
+    errdefer Lib.gesture_event_free(Handle { raw: release })
+    let drag: u64 = 0
+    check_vt(Lib.gesture_event_new(.None, mut drag, 2))?
+    errdefer Lib.gesture_event_free(Handle { raw: drag })
+    let tick: u64 = 0
+    check_vt(Lib.gesture_event_new(.None, mut tick, 3))?
+    errdefer Lib.gesture_event_free(Handle { raw: tick })
+
+    let .Some(cluster) = Lib.alloc(.None, CLUSTER_BYTES) else { fail VtError.OutOfMemory }
+    let fx = std.hot.box_new<Effects>(Effects {})
+    let term = Terminal {
+        t
+        state: Handle { raw: state }
+        rows_it: Handle { raw: rows_it }
+        cells_it: Handle { raw: cells_it }
+        gesture: Handle { raw: gesture }
+        press: Handle { raw: press }
+        drag: Handle { raw: drag }
+        release: Handle { raw: release }
+        tick: Handle { raw: tick }
+        cluster
+        fx
+        cols: opts.cols
+        rows: opts.rows
+    }
+    let _ = Lib.set_ptr(t, OPT_USERDATA, addr_of_raw(fx))
+    let _ = Lib.set_ptr(t, OPT_WRITE_PTY, addr_of_raw(Lib.write_pty_sym().raw()))
+    let _ = Lib.set_ptr(t, OPT_BELL, addr_of_raw(Lib.bell_sym().raw()))
+    let _ = Lib.set_ptr(t, OPT_TITLE_CHANGED, addr_of_raw(Lib.title_sym().raw()))
+    let _ = Lib.set_ptr(t, OPT_PWD_CHANGED, addr_of_raw(Lib.pwd_sym().raw()))
+    let _ = Lib.set_ptr(t, OPT_CLIPBOARD_WRITE, addr_of_raw(Lib.clipboard_sym().raw()))
+    let _ = Lib.set_ptr(t, OPT_NOTIFICATION, addr_of_raw(Lib.notify_sym().raw()))
+    let _ = Lib.set_ptr(t, OPT_PROGRESS, addr_of_raw(Lib.progress_sym().raw()))
+    let _ = Lib.set_ptr(t, OPT_RENDER_HOLD, addr_of_raw(Lib.hold_sym().raw()))
+    // The Windows console keeps a screen without scrollback and repaints it after a resize. Pulling
+    // history back down would put the two out of step, and the repaint would then erase lines.
+    let off: [u8; 1] = [0]
+    let _ = Lib.set_u8(t, OPT_RESIZE_PULL, off[..])
+    // Images are not drawn yet, so report them as unsupported instead of swallowing them.
+    let none: [u64; 1] = [0]
+    let _ = Lib.set_u64(t, OPT_KITTY_IMAGES, none[..])
+    let history: [u64; 1] = [opts.scrollback_bytes]
+    let _ = Lib.set_u64(t, OPT_SCROLLBACK_BYTES, history[..])
+    term.set_cursor(opts.cursor, opts.cursor_blink)
+    term.set_colors(colors)
+    // Joined emoji and flags occupy one wide cell, as in Ghostty itself.
+    let _ = Lib.set_mode(t, OPT_MODE_DEFAULT, CMode { mode: MODE_GRAPHEMES, value: true })
+    term
+}
+
+pub fn Terminal.close(move term: Terminal) needs { Lib } {
+    Lib.gesture_event_free(term.press)
+    Lib.gesture_event_free(term.release)
+    Lib.gesture_event_free(term.drag)
+    Lib.gesture_event_free(term.tick)
+    Lib.gesture_free(term.gesture, term.t)
+    Lib.cells_free(term.cells_it)
+    Lib.rows_free(term.rows_it)
+    Lib.state_free(term.state)
+    Lib.terminal_free(term.t)
+    Lib.dealloc(.None, .Some(term.cluster), CLUSTER_BYTES)
+    std.hot.box_drop<Effects>(term.fx)
+}
+
+pub fn Terminal.set_colors(term: Terminal, colors: Colors) needs { Lib } {
+    let _ = Lib.set_rgb(term.t, OPT_FOREGROUND, colors.foreground)
+    let _ = Lib.set_rgb(term.t, OPT_BACKGROUND, colors.background)
+    match colors.cursor {
+        .Some(c) => { let _ = Lib.set_rgb(term.t, OPT_CURSOR, c) }
+        .None => { let _ = Lib.set_ptr(term.t, OPT_CURSOR, .None) }
+    }
+    let _ = Lib.set_palette(term.t, OPT_PALETTE, CPalette { colors: palette_256(colors.ansi) })
+}
+
+pub fn Terminal.set_cursor(term: Terminal, shape: CursorShape, blink: bool) needs { Lib } {
+    let style: [i32; 1] = [cursor_code(shape)]
+    let _ = Lib.set_i32(term.t, OPT_CURSOR_STYLE, style[..])
+    let on: [u8; 1] = [if blink { 1 } else { 0 }]
+    let _ = Lib.set_u8(term.t, OPT_CURSOR_BLINK, on[..])
+}
+
+pub fn Terminal.set_scrollback(term: Terminal, bytes: u64) needs { Lib } {
+    let v: [u64; 1] = [bytes]
+    let _ = Lib.set_u64(term.t, OPT_SCROLLBACK_BYTES, v[..])
+}
+
+/// Parses program output. Side effects accumulate until `take_effects`.
+pub fn Terminal.write(term: Terminal, data: [u8]) needs { Lib } {
+    Lib.vt_write(term.t, data)
+}
+
+/// Removes and returns everything recorded since the last call. `held` is a level, not an event,
+/// so it carries over.
+pub fn Terminal.take_effects(term: Terminal) -> Effects {
+    let fx = std.hot.box_take<Effects>(term.fx)
+    std.hot.box_put<Effects>(term.fx, Effects { held: fx.held })
+    fx
+}
+
+pub fn Terminal.resize(mut term: Terminal, cols: u16, rows: u16, cell_w: u32, cell_h: u32) -> bool needs { Lib } {
+    if cols == 0 || rows == 0 { return false }
+    if Lib.terminal_resize(term.t, cols, rows, cell_w, cell_h) != 0 { return false }
+    term.cols = cols
+    term.rows = rows
+    term.cell_w = cell_w
+    term.cell_h = cell_h
+    true
+}
+
+pub fn Terminal.reset(term: Terminal) needs { Lib } { Lib.terminal_reset(term.t) }
+
+pub fn Terminal.scroll(term: Terminal, how: Scroll) needs { Lib } {
+    let c = match how {
+        .Top => CScroll { tag: 0, value: 0 },
+        .Bottom => CScroll { tag: 1, value: 0 },
+        .Lines(n) => CScroll { tag: 2, value: n },
+        .Row(n) => CScroll { tag: 3, value: n.to_i64() },
+        .Prompt(n) => CScroll { tag: 4, value: n },
+    }
+    let _ = Lib.scroll(term.t, move c)
+}
+
+pub fn Terminal.scrollbar(term: Terminal) -> Scrollbar needs { Lib } {
+    let s = CScrollbar {}
+    let _ = Lib.get_scrollbar(term.t, DATA_SCROLLBAR, mut s)
+    Scrollbar { total: s.total, offset: s.offset, len: s.len }
+}
+
+pub fn Terminal.at_bottom(term: Terminal) -> bool needs { Lib } {
+    let s = term.scrollbar()
+    s.offset + s.len >= s.total
+}
+
+pub fn Terminal.mode(term: Terminal, mode: u16) -> bool needs { Lib } {
+    let m = CMode { mode }
+    Lib.get_mode(term.t, DATA_MODE, mut m) == 0 && m.value
+}
+
+/// True when the program asked for mouse events.
+pub fn Terminal.mouse_tracking(term: Terminal) -> bool needs { Lib } {
+    let v: u8 = 0
+    Lib.get_u8(term.t, DATA_MOUSE_TRACKING, mut v) == 0 && v != 0
+}
+
+pub fn Terminal.alternate_screen(term: Terminal) -> bool needs { Lib } {
+    let v: i32 = 0
+    Lib.get_i32(term.t, DATA_SCREEN, mut v) == 0 && v == 1
+}
+
+pub fn Terminal.title(term: Terminal) -> str needs { Lib } {
+    let s = CString {}
+    if Lib.get_string(term.t, DATA_TITLE, mut s) != 0 { return "" }
+    read_string(s, MAX_LABEL)
+}
+
+/// The working directory the shell last reported, exactly as sent (often a `file://` URL).
+pub fn Terminal.pwd(term: Terminal) -> str needs { Lib } {
+    let s = CString {}
+    if Lib.get_string(term.t, DATA_PWD, mut s) != 0 { return "" }
+    read_string(s, MAX_LABEL)
+}
+
+fn Terminal.viewport_ref(term: Terminal, x: u16, y: u32) -> Option<GridRef> needs { Lib } {
+    let r = GridRef {}
+    if Lib.grid_ref(term.t, CPoint { tag: 1, x, y }, mut r) == 0 { .Some(r) } else { .None }
+}
+
+/// The hyperlink (OSC 8) under a viewport cell.
+pub fn Terminal.link_at(term: Terminal, x: u16, y: u32) -> Option<str> needs { Lib } {
+    let .Some(r) = term.viewport_ref(x, y) else { return .None }
+    let bytes = std.bytes.Bytes.zeroed(2048)
+    let n: u64 = 0
+    let code = {
+        let into: [u8] = bytes.slice_mut(0, 2048)
+        Lib.grid_ref_uri(r, mut into, 2048, mut n)
+    }
+    if code != 0 || n == 0 || n > 2048 { return .None }
+    bytes.truncate(n)
+    .Some(bytes.into_str_lossy())
+}
