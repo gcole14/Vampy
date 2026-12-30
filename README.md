@@ -1,5 +1,7 @@
 # Vampy
 
+[![BloodPkg](https://bloodpkg.org/badge/gcole14/vampy.svg)](https://bloodpkg.org/pkg/gcole14/vampy/)
+
 <img src="vampy/assets/vampy.png" width="128" alt="">
 
 A terminal for Windows, written in [Blood](https://blood-lang.org) on top of
