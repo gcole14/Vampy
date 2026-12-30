@@ -203,11 +203,7 @@ priv fn Live.settle(mut l: Live) needs { ui.WindowHost, ghostty.Lib, Win, std.sy
         l.app.want_fullscreen = false
         let _ = ui.WindowHost.toggle_fullscreen(l.sh.host_handle())
     }
-    if l.app.reload_ns != 0 && l.app.now >= l.app.reload_ns {
-        l.app.reload_ns = 0
-        l.app.load_config()
-        if l.app.conf.problems.len() > 0 { l.app.say("vampy.conf ${l.app.conf.problems[0]}") }
-    }
+    if l.app.reload_ns != 0 && l.app.now >= l.app.reload_ns { l.app.config_changed() }
     l.app.tell_sizes()
     if l.app.cursor_stale {
         l.app.cursor_stale = false
@@ -279,7 +275,8 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
     let conf_path = if args.config.len() > 0 { args.config.clone() } else {
         "${std.sys.Env.var_non_empty("APPDATA") ?? home}\\vampy\\vampy.conf"
     }
-    let conf = parse_config(std.sys.Fs.read_text(conf_path) ?? "")
+    let conf_text = std.sys.Fs.read_text(conf_path) ?? ""
+    let conf = parse_config(conf_text)
     if args.command.len() > 0 { conf.command = args.command.clone(); conf.shell_integration = false }
     let offscreen = args.shot.len() > 0
 
@@ -298,7 +295,7 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
     let quit_ev = io.quit_ev
     let base = io.base
     let host = sh.host_handle()
-    let app = App { conf, conf_path, io, input: ghostty.Input.open()?, home, now: std.sys.Clock.now(), reload_fonts: true, refit: true }
+    let app = App { conf, conf_path, conf_text, io, input: ghostty.Input.open()?, home, now: std.sys.Clock.now(), reload_fonts: true, refit: true }
     let l = Live { sh, scene, app, offscreen, home: folder_of(std.sys.Process.self_path() ?? "") }
 
     // Size the window to the configured number of cells.
@@ -323,9 +320,8 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
     scope {
         let worker = fork { io_forward(port, base, host, quit_ev) }
         let id = std.hot.box_new<Live>(move l)
-        run_loop(id, host, args)
+        run_loop(id, host, quit_ev, args)
         let done = std.hot.box_into_inner<Live>(id)
-        while done.app.panes.len() > 0 { try { let p = done.app.panes.pop()?; p.close() } catch { _ => { break } } }
         done.app.io.shut_down()
         done.sh.close()
         std.tasks.Task.join_ok(move worker)
@@ -334,7 +330,14 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
     0
 }
 
-priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+/// Ends every session and takes the window away, so that quitting looks instant even while a
+/// background request is still winding down.
+priv fn Live.leave(mut l: Live) needs { Win, ui.WindowHost, ghostty.Lib } {
+    if !l.offscreen { l.sh.set_visible(false) }
+    while l.app.panes.len() > 0 { try { let p = l.app.panes.pop()?; p.close() } catch { _ => { break } } }
+}
+
+priv fn run_loop(id: u64, host: u64, quit_ev: u64, args: Args) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let scratch = std.bytes.Bytes.zeroed(BLOCK_CAP)
     let began = std.sys.Clock.now()
@@ -359,7 +362,7 @@ priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, gho
                 if l.app.want_update_check {
                     l.app.want_update_check = false
                     let manual = l.app.update_manual
-                    tasks.push_linear(fork { run_update_check(host, manual) })
+                    tasks.push_linear(fork { run_update_check(host, quit_ev, manual) })
                 }
                 if l.app.want_update_download.take() is .Some(info) {
                     let temp = std.sys.Env.var_non_empty("TEMP") ?? l.app.home.clone()
@@ -368,7 +371,7 @@ priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, gho
                     tasks.push_linear(fork {
                         let d_info = std.hot.box_into_inner<UpdateInfo>(info_id)
                         let d_temp = std.hot.box_into_inner<str>(temp_id)
-                        run_update_download(host, move d_info, d_temp)
+                        run_update_download(host, quit_ev, move d_info, d_temp)
                     })
                 }
             }
@@ -393,6 +396,10 @@ priv fn run_loop(id: u64, host: u64, args: Args) needs { Win, ui.WindowHost, gho
                 }
             }
             let quit = l.app.quit || !l.sh.is_open()
+            if quit {
+                let _ = Win.set_event(quit_ev)
+                l.leave()
+            }
             std.hot.box_put<Live>(id, move l)
             if quit { break }
         }

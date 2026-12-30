@@ -9,6 +9,10 @@ priv const RELEASES_PATH: str = "/repos/gcole14/Vampy/releases/latest"
 priv const MAX_JSON_BYTES: u64 = 1_048_576
 priv const MAX_ASSET_BYTES: u64 = 134_217_728
 
+/// Longest wait for each step of a request. Quitting has to wait for one at worst.
+priv const HTTP_CONNECT_MS: i32 = 10_000
+priv const HTTP_REPLY_MS: i32 = 15_000
+
 priv const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000
 priv const WINHTTP_QUERY_STATUS_NUMBER: u32 = 0x2000_0013
 
@@ -126,11 +130,16 @@ fn parse_release_json(body: [u8]) -> Option<UpdateInfo> {
     .Some(UpdateInfo { version, url: best_url, asset_name: best_name, page_url, is_zip: best_zip })
 }
 
-priv fn winhttp_get(host: str, path: str, accept: str, max_bytes: u64) -> std.Result<Vec<u8>, str> needs { Win } {
+priv fn quitting(quit_ev: u64) -> bool needs { Win } { Win.wait_single(quit_ev, 0) == 0 }
+
+/// Blocks until the reply is complete. Gives up between steps once `quit_ev` is set.
+priv fn winhttp_get(quit_ev: u64, host: str, path: str, accept: str, max_bytes: u64) -> std.Result<Vec<u8>, str> needs { Win } {
+    if quitting(quit_ev) { return .Err("cancelled") }
     let agent_w = std.sys.utf8_to_utf16_nul("Vampy/${VERSION}")
     let session = Win.http_open(agent_w.view_of(), 0, .None, .None, 0)
     if session == 0 { return .Err("could not open HTTP session") }
     defer { let _ = Win.http_close(session) }
+    let _ = Win.http_timeouts(session, HTTP_CONNECT_MS, HTTP_CONNECT_MS, HTTP_CONNECT_MS, HTTP_REPLY_MS)
 
     let host_w = std.sys.utf8_to_utf16_nul(host)
     let conn = Win.http_connect(session, host_w.view_of(), 443, 0)
@@ -163,6 +172,7 @@ priv fn winhttp_get(host: str, path: str, accept: str, max_bytes: u64) -> std.Re
     let out = std.bytes.Bytes.with_capacity(if max_bytes > 65536 { 65536 } else { max_bytes })
     let chunk: [u8; 16384] = [0; 16384]
     loop {
+        if quitting(quit_ev) { return .Err("cancelled") }
         let read: u32 = 0
         if Win.http_read(req, mut chunk[..], 16384, mut read) == 0 {
             return .Err("connection dropped while downloading")
@@ -195,8 +205,8 @@ priv fn post_update(host: u64, move ev: UpdateEvent) needs { Win } {
 }
 
 /// Runs on a background thread. Fetches the latest GitHub release and posts `EV_UPDATE`.
-fn run_update_check(host: u64, manual: bool) needs { Win } {
-    let res = winhttp_get(RELEASES_HOST, RELEASES_PATH, "Accept: application/vnd.github+json\r\n", MAX_JSON_BYTES)
+fn run_update_check(host: u64, quit_ev: u64, manual: bool) needs { Win } {
+    let res = winhttp_get(quit_ev, RELEASES_HOST, RELEASES_PATH, "Accept: application/vnd.github+json\r\n", MAX_JSON_BYTES)
     let ev: UpdateEvent = match move res {
         .Err(reason) => .CheckFailed { reason, manual },
         .Ok(bytes) => match parse_release_json(bytes.view_of()) {
@@ -208,7 +218,7 @@ fn run_update_check(host: u64, manual: bool) needs { Win } {
 }
 
 /// Runs on a background thread. Downloads the release asset into `%TEMP%\vampy-update\`.
-fn run_update_download(host: u64, move info: UpdateInfo, temp_dir: str) needs { Win, std.sys.Fs } {
+fn run_update_download(host: u64, quit_ev: u64, move info: UpdateInfo, temp_dir: str) needs { Win, std.sys.Fs } {
     let .Some((srv, path)) = split_https_url(info.url) else {
         post_update(host, .DownloadFailed { info, reason: "invalid download URL" })
         return
@@ -223,7 +233,7 @@ fn run_update_download(host: u64, move info: UpdateInfo, temp_dir: str) needs { 
         return
     } }
     let dest = "${dir}\\${info.asset_name}"
-    let res = winhttp_get(srv, path, "", MAX_ASSET_BYTES)
+    let res = winhttp_get(quit_ev, srv, path, "", MAX_ASSET_BYTES)
     match move res {
         .Err(reason) => post_update(host, .DownloadFailed { info, reason }),
         .Ok(bytes) => {

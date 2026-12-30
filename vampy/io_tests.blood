@@ -170,3 +170,48 @@ test "the built-in font loads in all four styles and fits the grid" {
         sh.close()
     }
 }
+
+test "a locked config file keeps the current settings, and unchanged text is not applied again" {
+    provide { Win, ghostty.Lib, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.Clock.Live } {
+        let path = "${std.sys.Env.var_non_empty("TEMP") ?? "."}\\vampy-lock-${std.sys.Clock.now()}.conf"
+        std.sys.write_text(path, "font-size = 20\n")?
+        let a = App { conf: default_config(), conf_path: path.clone(), io: Io.open()?, input: ghostty.Input.open()?, now: 1 }
+        assert a.load_config(false) == .Changed
+        assert a.conf.font_size == 20.0
+        let rev = a.conf_rev
+        assert a.load_config(false) == .Same
+        assert a.conf_rev == rev
+        assert a.load_config(true) == .Changed
+
+        // Opened without sharing, as a virus scanner does.
+        let wide = std.sys.utf8_to_utf16_nul(path)
+        let held = Win.create_file(wide.view_of(), 0x8000_0000, 0, .None, 3, 0, 0)
+        assert win_valid(held)
+        a.config_changed()
+        assert a.conf.font_size == 20.0
+        assert a.reload_ns > a.now
+        win_close(held)
+        std.sys.write_text(path, "font-size = 30\n")?
+        a.config_changed()
+        assert a.conf.font_size == 30.0
+        assert a.reload_ns == 0 && a.reload_tries == 0
+
+        // Deleting the file still brings the defaults back.
+        std.sys.Fs.remove(path)?
+        a.config_changed()
+        assert a.conf.font_size == default_config().font_size
+        a.io.close()
+    }
+}
+
+test "a request does not start once the app is quitting" {
+    provide { Win } {
+        let quit_ev = Win.create_event(.None, 1, 1, .None)
+        assert win_valid(quit_ev)
+        match winhttp_get(quit_ev, "example.invalid", "/", "", 1024) {
+            .Err(reason) => { assert reason == "cancelled" }
+            .Ok(_) => { assert false }
+        }
+        win_close(quit_ev)
+    }
+}

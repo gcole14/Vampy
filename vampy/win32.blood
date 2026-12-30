@@ -80,6 +80,7 @@ pub shareable extern service Win {
 
     // winhttp
     priv fn http_open(@ptr agent: [u16], access: u32, @ptr proxy: Option<[u16]>, @ptr bypass: Option<[u16]>, flags: u32) -> u64 = "WinHttpOpen"
+    priv fn http_timeouts(h: u64, resolve_ms: i32, connect_ms: i32, send_ms: i32, receive_ms: i32) -> i32 = "WinHttpSetTimeouts"
     priv fn http_connect(session: u64, @ptr server: [u16], port: u16, reserved: u32) -> u64 = "WinHttpConnect"
     priv fn http_open_request(conn: u64, @ptr verb: [u16], @ptr path: [u16], @ptr ver: Option<[u16]>, @ptr referrer: Option<[u16]>, accept: Option<WinPtr>, flags: u32) -> u64 = "WinHttpOpenRequest"
     priv fn http_send(req: u64, @ptr headers: Option<[u16]>, headers_len: u32, opt: Option<WinPtr>, opt_len: u32, total_len: u32, ctx: u64) -> i32 = "WinHttpSendRequest"

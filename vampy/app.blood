@@ -57,6 +57,8 @@ struct Toast { text: str, until_ns: u64 }
 struct App {
     conf: Config
     conf_path: str = ""
+    /// What `conf` was read from, so that other changes in its folder cost nothing.
+    conf_text: str = ""
     conf_dir: u64 = 0
     io: Io
     input: ghostty.Input
@@ -122,6 +124,8 @@ struct App {
     reload_fonts: bool = false
     /// Read the config again at this time, or 0.
     reload_ns: u64 = 0
+    /// Failed attempts to read a config file that exists.
+    reload_tries: u32 = 0
     /// Shell output arrived in this batch, so more is likely right behind it.
     busy: bool = false
     quit: bool = false
@@ -137,6 +141,8 @@ priv const BLINK_NS: u64 = 530_000_000
 priv const COMPRESS_IDLE_NS: u64 = 3_000_000_000
 priv const COMPRESS_STEP_NS: u64 = 50_000_000
 priv const FIND_BUDGET_NS: u64 = 2_000_000
+priv const RELOAD_RETRY_NS: u64 = 250_000_000
+priv const RELOAD_TRIES: u32 = 20
 
 fn App.px(a: App, pt: f32) -> i32 { std.f32.round(pt * a.m.scale).to_i32() }
 
@@ -477,10 +483,9 @@ fn App.tick(mut a: App) -> u64 needs { Win, ghostty.Lib } {
     } else if !a.blink_on { a.blink_on = true; a.dirty = true }
     if a.compress_supported {
         for i in 0..a.panes.len() {
-            let id = a.panes[i].id
-            let visible = a.placed.any(|p| p.pane == id)
+            // Hidden panes wait too: compressing pages that are still being written wastes the work.
             let idle_at = a.panes[i].last_activity_ns + COMPRESS_IDLE_NS
-            if visible && a.now < idle_at {
+            if a.now < idle_at {
                 next = std.num.min<u64>(next, idle_at)
                 continue
             }
@@ -744,7 +749,10 @@ fn App.run(mut a: App, action: Action) -> bool needs { Win, ghostty.Lib, std.sys
         .FontReset => { a.zoom = 0.0; a.refit = true }
         .Palette => { a.overlay = .Palette { query: "", pick: 0, matches: commands() }; a.dirty = true; a.cursor_stale = true }
         .OpenConfig => a.open_config(),
-        .ReloadConfig => { a.load_config(); a.say(if a.conf.problems.len() == 0 { "config reloaded" } else { a.conf.problems[0].clone() }) }
+        .ReloadConfig => {
+            if a.load_config(true) == .Unreadable { a.say("could not read ${a.conf_path}") }
+            else { a.say(if a.conf.problems.len() == 0 { "config reloaded" } else { a.conf.problems[0].clone() }) }
+        }
         .CheckUpdate => a.request_update_check(true),
         .Fullscreen => a.want_fullscreen = true,
         .Quit => a.quit = true,
@@ -794,9 +802,18 @@ fn App.paste_now(mut a: App, text: str) needs { Win, ghostty.Lib } {
 
 // Config
 
-fn App.load_config(mut a: App) needs { ghostty.Lib, std.sys.Fs } {
-    let text = std.sys.Fs.read_text(a.conf_path) ?? ""
+@derive(Copy, Eq, Show)
+enum Loaded { Changed, Same, Unreadable }
+
+/// Reads the config again. A file that exists but cannot be read, such as one a virus scanner holds
+/// open, leaves the current settings alone. Unless `force`, unchanged text does too.
+fn App.load_config(mut a: App, force: bool) -> Loaded needs { Win, ghostty.Lib, std.sys.Fs } {
+    let read: Option<str> = try { .Some(std.sys.Fs.read_text(a.conf_path)?) } catch { _ => .None }
+    if read is .None && is_file(a.conf_path) { return .Unreadable }
+    let text = read ?? ""
+    if !force && text == a.conf_text { return .Same }
     a.conf = parse_config(text)
+    a.conf_text = text
     a.conf_rev += 1
     a.bar_rev += 1
     a.tabs_stale = true
@@ -811,6 +828,22 @@ fn App.load_config(mut a: App) needs { ghostty.Lib, std.sys.Fs } {
     for i in 0..a.panes.len() { a.panes[i].stale = true }
     a.refit = true
     a.reload_fonts = true
+    .Changed
+}
+
+/// The config file changed on disk. Tries again for a few seconds if it is locked.
+fn App.config_changed(mut a: App) needs { Win, ghostty.Lib, std.sys.Fs } {
+    a.reload_ns = 0
+    match a.load_config(false) {
+        .Changed => { if a.conf.problems.len() > 0 { a.say("vampy.conf ${a.conf.problems[0]}") } }
+        .Same => {}
+        .Unreadable => {
+            a.reload_tries += 1
+            if a.reload_tries < RELOAD_TRIES { a.reload_ns = a.now + RELOAD_RETRY_NS; return }
+            a.say("could not read ${a.conf_path}")
+        }
+    }
+    a.reload_tries = 0
 }
 
 fn create_config(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
