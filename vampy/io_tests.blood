@@ -54,8 +54,8 @@ priv fn run_child(command: str, sizes: Vec<(u16, u16)>, typed: Vec<(str, str)>) 
                     match io.op(b) {
                         .Read { .. } => {
                             if e.mods != 0 || e.b == 0 { eof = true; io.release(b); continue }
-                            io.take_bytes(b, e.b.to_u64(), mut bytes)
-                            term.write(bytes.view_of())
+                            let got = io.read_into(b, e.b.to_u64(), mut bytes)
+                            term.write(bytes.view_range(0, got))
                             let fx = term.take_effects()
                             if fx.reply.len() > 0 { let _ = io.write(7, child.input, fx.reply.view_of()) }
                             if !io.read(child.output, b) { eof = true }

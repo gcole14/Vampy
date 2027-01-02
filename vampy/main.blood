@@ -156,7 +156,7 @@ fn Live.on_event(mut l: Live, e: ui.engine.HostEvent, mut scratch: std.bytes.Byt
         3 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_move(x, y, e.t_ns) }
         4 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_move(x, y, e.t_ns); l.app.on_down(button, e.t_ns) }
         5 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_move(x, y, e.t_ns); l.app.on_up(button) }
-        6 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_wheel(e.b.to_f32() / 16.0) }
+        6 => { if mods != l.app.mods { l.app.mods = mods; l.app.cursor_stale = true }; l.app.on_wheel(e.b.to_f32() / 16.0, e.mods) }
         7 => { if mods != l.app.mods { l.app.cursor_stale = true }; l.app.on_key(e.a.to_u32(), e.b, mods, repeat) }
         8 => { if mods != l.app.mods { l.app.cursor_stale = true }; l.app.on_text(e.a.to_u32(), e.b.to_u32(), mods, repeat) }
         18 => { if mods != l.app.mods { l.app.cursor_stale = true }; l.app.on_key_up(e.a.to_u32(), e.b, mods) }
@@ -334,7 +334,7 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
 /// background request is still winding down.
 priv fn Live.leave(mut l: Live) needs { Win, ui.WindowHost, ghostty.Lib } {
     if !l.offscreen { l.sh.set_visible(false) }
-    while l.app.panes.len() > 0 { try { let p = l.app.panes.pop()?; p.close() } catch { _ => { break } } }
+    while l.app.panes.len() > 0 { try { let p = l.app.panes.pop()?; p.close() } catch { std.NotFound {} => { break } } }
 }
 
 priv fn run_loop(id: u64, host: u64, quit_ev: u64, args: Args) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {

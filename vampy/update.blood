@@ -70,7 +70,7 @@ fn split_https_url(url: str) -> Option<(str, str)> {
     let cut = rest.find("/") ?? rest.len()
     let host = rest[..cut].clone()
     if host.len() == 0 || host.contains("@") || host.contains(":") { return .None }
-    let path = if cut < rest.len() { rest[cut..].clone() } else { "/".clone() }
+    let path = if cut < rest.len() { rest[cut..].clone() } else { "/" }
     .Some((host, path))
 }
 
@@ -95,24 +95,24 @@ fn safe_asset_name(name: str) -> str {
 /// Parses GitHub's `/releases/latest` JSON payload. Prefers the Inno Setup installer over the zip.
 fn parse_release_json(body: [u8]) -> Option<UpdateInfo> {
     let cur = std.json.Cursor.new(body)
-    let tag = (cur.opt_str("tag_name") catch { _ => .None }) ?? ""
+    let tag = (cur.opt_str("tag_name") catch { std.json.Bad { .. } => .None }) ?? ""
     if tag.len() == 0 { return .None }
     let version = if tag.starts_with("v") || tag.starts_with("V") { tag[1..].clone() } else { tag }
-    let page_url = (cur.opt_str("html_url") catch { _ => .None }) ?? "https://github.com/gcole14/Vampy/releases/latest"
+    let page_url = (cur.opt_str("html_url") catch { std.json.Bad { .. } => .None }) ?? "https://github.com/gcole14/Vampy/releases/latest"
 
     let best_name = ""
     let best_url = ""
     let best_zip = false
     let best_rank: i32 = 0
 
-    let assets_opt = cur.opt_field("assets") catch { _ => .None }
+    let assets_opt = cur.opt_field("assets") catch { std.json.Bad { .. } => .None }
     if assets_opt is .Some(assets) {
         let arr = assets
         loop {
-            let elem = arr.next_elem() catch { _ => .None }
+            let elem = arr.next_elem() catch { std.json.Bad { .. } => .None }
             let .Some(item) = elem else { break }
-            let name = (item.opt_str("name") catch { _ => .None }) ?? ""
-            let dl = (item.opt_str("browser_download_url") catch { _ => .None }) ?? ""
+            let name = (item.opt_str("name") catch { std.json.Bad { .. } => .None }) ?? ""
+            let dl = (item.opt_str("browser_download_url") catch { std.json.Bad { .. } => .None }) ?? ""
             if name.len() == 0 || !is_trusted_url(dl) { continue }
             let low = std.text.lower(name)
             let (rank, is_zip): (i32, bool) = if low.ends_with(".exe") && low.contains("setup") { (2, false) }
@@ -228,7 +228,7 @@ fn run_update_download(host: u64, quit_ev: u64, move info: UpdateInfo, temp_dir:
         return
     }
     let dir = "${temp_dir}\\vampy-update"
-    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {
         post_update(host, .DownloadFailed { info, reason: "could not create temp folder" })
         return
     } }
@@ -240,7 +240,7 @@ fn run_update_download(host: u64, quit_ev: u64, move info: UpdateInfo, temp_dir:
             try {
                 std.sys.Fs.write(dest, bytes)?
                 post_update(host, .Downloaded { path: dest, is_zip: info.is_zip })
-            } catch { _ => {
+            } catch { std.sys.IoError { .. } => {
                 post_update(host, .DownloadFailed { info, reason: "could not write update file" })
             } }
         }
@@ -269,7 +269,7 @@ fn launch_update_installer(path: str, is_zip: bool) -> bool needs { Win, std.sys
     try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.write_text(script_path, script)?
-    } catch { _ => { return false } }
+    } catch { std.sys.IoError { .. } => { return false } }
     let verb = std.sys.utf8_to_utf16_nul("open")
     let file = std.sys.utf8_to_utf16_nul("cmd.exe")
     let args = std.sys.utf8_to_utf16_nul("/c \"${script_path}\"")

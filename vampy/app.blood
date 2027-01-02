@@ -255,14 +255,14 @@ fn App.spawn(mut a: App, cwd: str, area: Area) -> Option<u32> needs { Win, ghost
     try {
         a.panes.push(Pane.open(mut a.io, id, a.conf, cwd, cols, rows, a.now, cmd, exe)?)
         .Some(id)
-    } catch { _ => { a.say("could not create a terminal"); .None } }
+    } catch { ghostty.VtError.OutOfMemory | ghostty.VtError.Rejected { .. } => { a.say("could not create a terminal"); .None } }
 }
 
 fn App.new_tab(mut a: App, cwd: str) needs { Win, ghostty.Lib, std.sys.Env } {
     let bar = a.px(BAR)
     let .Some(id) = a.spawn(cwd, Area { x: 0, y: bar, w: a.w, h: a.h - bar }) else { return }
     let at = if a.tabs.len() == 0 { 0 } else { a.active + 1 }
-    try { a.tabs.insert(at, Tab { tree: Tree.one(id), focus: id })? } catch { _ => { return } }
+    try { a.tabs.insert(at, Tab { tree: Tree.one(id), focus: id })? } catch { std.NotFound {} => { return } }
     a.go_tab(at)
 }
 
@@ -344,11 +344,12 @@ fn App.close_pane(mut a: App, id: u32) needs { Win, ghostty.Lib } {
                 a.tabs[t].focus = if next is .Some(n) && left.contains(n) { n } else { left[0] }
             }
         } else {
-            try { let _ = a.tabs.remove(t)? } catch { _ => {} }
-            if a.active > t || a.active >= a.tabs.len() && a.active > 0 { a.active -= 1 }
+            let removed = try { let _ = a.tabs.remove(t)?; true } catch { std.NotFound {} => false }
+            if removed && (a.active > t || a.active >= a.tabs.len() && a.active > 0) { a.active -= 1 }
         }
     }
-    try { let gone = a.panes.remove(i)?; gone.close() } catch { _ => {} }
+    let gone: Option<Pane> = try { .Some(a.panes.remove(i)?) } catch { std.NotFound {} => .None }
+    match move gone { .Some(p) => p.close(), .None => {} }
     if a.tabs.len() == 0 { a.quit = true; return }
     a.focus_moved(old)
     a.relayout()
@@ -526,7 +527,7 @@ priv fn App.shell_ended(mut a: App, id: u32) needs { Win, ghostty.Lib } {
     let code = a.panes[i].exit_code
     if code != 0 && a.now - a.panes[i].started_ns < FAILED_START_NS {
         let child = a.panes[i].child.take()
-        if child is .Some(_) { match move child { .Some(c) => c.close(), .None => {} } }
+        match move child { .Some(c) => c.close(), .None => {} }
         a.panes[i].close_ns = 0
         a.panes[i].say("the shell exited with code ${code}")
         a.dirty = true
@@ -543,13 +544,13 @@ fn App.start_find(mut a: App) needs { ghostty.Lib } {
         a.finder = .Some(Finder { pane: a.panes[i].id, find })
         // Start from the selection when it is a single short line.
         if a.panes[i].term.selected_text() is .Some(t) && t.len() < 200 && !t.contains("\n") { a.set_query(t) }
-    } catch { _ => a.say("find is not available") }
+    } catch { ghostty.VtError.OutOfMemory | ghostty.VtError.Rejected { .. } => a.say("find is not available") }
     a.dirty = true
 }
 
 fn App.end_find(mut a: App) needs { ghostty.Lib } {
     let f = a.finder.take()
-    if f is .Some(_) { match move f { .Some(x) => x.find.close(), .None => {} } }
+    match move f { .Some(x) => x.find.close(), .None => {} }
     a.dirty = true
 }
 
@@ -808,7 +809,7 @@ enum Loaded { Changed, Same, Unreadable }
 /// Reads the config again. A file that exists but cannot be read, such as one a virus scanner holds
 /// open, leaves the current settings alone. Unless `force`, unchanged text does too.
 fn App.load_config(mut a: App, force: bool) -> Loaded needs { Win, ghostty.Lib, std.sys.Fs } {
-    let read: Option<str> = try { .Some(std.sys.Fs.read_text(a.conf_path)?) } catch { _ => .None }
+    let read: Option<str> = try { .Some(std.sys.Fs.read_text(a.conf_path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
     if read is .None && is_file(a.conf_path) { return .Unreadable }
     let text = read ?? ""
     if !force && text == a.conf_text { return .Same }
@@ -853,7 +854,7 @@ fn create_config(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 priv fn App.open_config(mut a: App) needs { Win, std.sys.Fs } {
     if !is_file(a.conf_path) {
-        try { create_config(a.conf_path)? } catch { _ => { a.say("could not create ${a.conf_path}"); return } }
+        try { create_config(a.conf_path)? } catch { std.sys.IoError { .. } => { a.say("could not create ${a.conf_path}"); return } }
         a.watch_config()
     }
     if !open_external(a.conf_path) { a.say("edit ${a.conf_path}") }

@@ -246,7 +246,7 @@ fn Pane.pointer(p: Pane, m: Metrics, x: i32, y: i32, t_ns: u64, rectangle: bool)
     ghostty.Pointer { x: (x - p.grid.x).to_f64(), y: (y - p.grid.y).to_f64(), col, row: row.to_u32(), t_ns, rectangle }
 }
 
-priv fn fill_row_cells(row: ghostty.Row, cols: u64, mut out: Vec<u32>, base: u64) {
+fn fill_row_cells(row: ghostty.Row, cols: u64, mut out: Vec<u32>, base: u64) {
     for r in row.runs {
         let at = base + r.col.to_u64()
         let single = r.to - r.from != r.cols.to_u32()
@@ -298,14 +298,6 @@ fn url_at_row(s: ghostty.Screen, row: u64, col: u16) -> Option<(str, u64, u64)> 
         .Some(u) => .Some((u.0, top * cols + u.1, top * cols + u.2)),
         .None => .None,
     }
-}
-
-/// The viewport as one code point per cell, 0 where a cell is blank or is the tail of a wide one.
-fn screen_cells(s: ghostty.Screen) -> Vec<u32> {
-    let cols = s.cols.to_u64()
-    let out: Vec<u32> = Vec.filled(cols * s.rows.len(), 0)
-    for y in 0..s.rows.len() { fill_row_cells(s.rows[y], cols, mut out, y * cols) }
-    out
 }
 
 priv fn is_url_char(c: u32) -> bool {

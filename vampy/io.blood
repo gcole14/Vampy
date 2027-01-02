@@ -157,15 +157,6 @@ fn Io.read_into(io: Io, block: u32, n: u64, mut into: std.bytes.Bytes) -> u64 ne
     len
 }
 
-/// Copies a completed read out of its block.
-fn Io.take_bytes(io: Io, block: u32, n: u64, mut into: std.bytes.Bytes) needs { Win } {
-    let len = std.num.min<u64>(n, BLOCK_CAP)
-    into.resize(len, 0)
-    if len == 0 { return }
-    let out: [u8] = into.slice_mut(0, len)
-    Win.copy_in(mut out, win_ptr(io.at(block) + BLOCK_DATA), len)
-}
-
 /// Reports changes to any file in `dir` as an `EV_IO` on a `.Watch` block. Returns the directory
 /// handle, or 0.
 fn Io.watch(mut io: Io, dir: str) -> u64 needs { Win } {

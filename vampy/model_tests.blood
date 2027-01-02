@@ -35,8 +35,10 @@ test "lines reach every cell edge they should join" {
 }
 
 test "no drawn character leaves its cell" {
-    let all = build_glyphs(9, 19, 1)
+    let all = empty_glyphs()
     assert all.len() == 164
+    for i in 0..160 { ensure_glyph(mut all, 0x2500 + i.to_u32(), 9, 19, 1) }
+    for i in 0..4 { ensure_glyph(mut all, 0xE0B0 + i.to_u32(), 9, 19, 1) }
     for art in all {
         assert art.len() > 0
         for b in art { assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= 9.0 && b.y + b.h <= 19.0 }
@@ -259,6 +261,13 @@ test "raster merges vertical spans and ensure_glyph builds lazily" {
     assert cache[glyph_slot(0x256D)].len() == arc.len()
 }
 
+priv fn screen_cells(s: ghostty.Screen) -> Vec<u32> {
+    let cols = s.cols.to_u64()
+    let out: Vec<u32> = Vec.filled(cols * s.rows.len(), 0)
+    for y in 0..s.rows.len() { fill_row_cells(s.rows[y], cols, mut out, y * cols) }
+    out
+}
+
 test "url_at_row matches screen_cells across wrapped rows" {
     provide { ghostty.Lib } {
         let c = default_config()
@@ -321,4 +330,32 @@ test "update box handle packs cleanly into two i32 event fields" {
     let (lo, hi) = pack_box_id(id)
     let recovered = std.hot.box_into_inner<UpdateEvent>(unpack_box_id(lo, hi))
     assert recovered is .UpToDate
+}
+
+test "wheel scrolling honors Blood 0.0.30 scale, quantization, page mode, and precise deltas" {
+    let acc: f32 = 0.0
+    // Default Windows 3 lines/notch = 100 pt.
+    assert wheel_steps(mut acc, 100.0, ui.engine.WHEEL_NOTCH, 29, false) == 3 && acc == 0.0
+    assert wheel_steps(mut acc, -100.0, ui.engine.WHEEL_NOTCH, 29, false) == -3 && acc == 0.0
+
+    // 1 line/notch and 4 lines/notch quantized to 1/16 pt (533/16 and 2133/16) never drop the first notch.
+    assert wheel_steps(mut acc, 533.0 / 16.0, ui.engine.WHEEL_NOTCH, 29, false) == 1 && acc == 0.0
+    assert wheel_steps(mut acc, -533.0 / 16.0, ui.engine.WHEEL_NOTCH, 29, false) == -1 && acc == 0.0
+    assert wheel_steps(mut acc, 2133.0 / 16.0, ui.engine.WHEEL_NOTCH, 29, false) == 4 && acc == 0.0
+
+    // Mouse-reporting apps take 1 click per 100 pt notch, including 3x 1-line quantized notches.
+    assert wheel_steps(mut acc, 100.0, ui.engine.WHEEL_NOTCH, 29, true) == 1 && acc == 0.0
+    assert wheel_steps(mut acc, 533.0 / 16.0, ui.engine.WHEEL_NOTCH, 29, true) == 0
+    assert wheel_steps(mut acc, 533.0 / 16.0, ui.engine.WHEEL_NOTCH, 29, true) == 0
+    assert wheel_steps(mut acc, 533.0 / 16.0, ui.engine.WHEEL_NOTCH, 29, true) == 1 && acc == 0.0
+
+    // Windows "One screen at a time" (UI_WHEEL_PAGE).
+    assert wheel_steps(mut acc, 500.0, ui.engine.WHEEL_NOTCH | ui.engine.WHEEL_PAGE, 29, false) == 29 && acc == 0.0
+    assert wheel_steps(mut acc, -500.0, ui.engine.WHEEL_NOTCH | ui.engine.WHEEL_PAGE, 29, false) == -29 && acc == 0.0
+    assert wheel_steps(mut acc, 500.0, ui.engine.WHEEL_NOTCH | ui.engine.WHEEL_PAGE, 29, true) == 9 && acc == 0.0
+
+    // Precision touchpad accumulates sub-line travel and resets on direction reversal.
+    assert wheel_steps(mut acc, 15.0, ui.engine.WHEEL_PRECISE, 29, false) == 0
+    assert wheel_steps(mut acc, 20.0, ui.engine.WHEEL_PRECISE, 29, false) == 1 && acc > 1.0 && acc < 2.0
+    assert wheel_steps(mut acc, -10.0, ui.engine.WHEEL_PRECISE, 29, false) == 0 && acc == -10.0
 }

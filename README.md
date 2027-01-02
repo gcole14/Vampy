@@ -21,7 +21,7 @@ first run: choose "More info", then "Run anyway".
 
 ## Build
 
-Needs Blood 0.0.27 on 64-bit Windows 11. Building the setup wizard also needs
+Needs Blood 0.0.30 on 64-bit Windows 11. Building the setup wizard also needs
 [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 
     .\build             builds dist\vampy.exe

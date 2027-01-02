@@ -375,17 +375,48 @@ fn App.on_move(mut a: App, x: i32, y: i32, t_ns: u64) needs { Win, ghostty.Lib }
     a.find_link()
 }
 
-fn App.on_wheel(mut a: App, dy: f32) needs { Win, ghostty.Lib } {
+/// The Windows UI host reports 100/3 points per scroll line (100 pt per default 3-line notch).
+priv const WHEEL_LINE_PT: f32 = 100.0 / 3.0
+priv const WHEEL_NOTCH_PT: f32 = 100.0
+
+/// Converts a host `EV_SCROLL` delta (`dy`, in points) and `HostEvent.mods` into whole scroll
+/// steps (lines for scrollback/alt-scroll, or wheel clicks for mouse-reporting apps).
+fn wheel_steps(mut acc: f32, dy: f32, wheel_mods: u32, page_lines: i64, reports: bool) -> i64 {
+    if dy == 0.0 { return 0 }
+    if ui.engine.wheel_page(wheel_mods) {
+        acc = 0.0
+        let span = if reports { std.num.max<i64>(page_lines / 3, 1) } else { std.num.max<i64>(page_lines, 1) }
+        return if dy > 0.0 { span } else { -span }
+    }
+    if (acc > 0.0 && dy < 0.0) || (acc < 0.0 && dy > 0.0) { acc = 0.0 }
+    let notch = ui.engine.wheel_notch(wheel_mods)
+    if notch && !reports {
+        acc = 0.0
+        let n = std.f32.round(dy / WHEEL_LINE_PT).to_i64()
+        return if n != 0 { n } else if dy > 0.0 { 1 } else { -1 }
+    }
+    let step: f32 = if reports { WHEEL_NOTCH_PT } else { WHEEL_LINE_PT }
+    acc += dy
+    // Account for 1/16 pt fixed-point quantization when summing notched deltas (e.g. 3 * 533/16 = 99.9375).
+    let fudge: f32 = if notch { if acc > 0.0 { 0.1 } else { -0.1 } } else { 0.0 }
+    let n = std.f32.trunc((acc + fudge) / step).to_i64()
+    if n == 0 { return 0 }
+    let rem = acc - n.to_f32() * step
+    acc = if notch && rem.abs() < 0.15 { 0.0 } else { rem }
+    n
+}
+
+fn App.on_wheel(mut a: App, dy: f32, wheel_mods: u32) needs { Win, ghostty.Lib } {
     let .Some(i) = a.pane_under(a.x, a.y) else { return }
-    // The host reports 8 points per line of the user's wheel setting.
-    let step: f32 = if a.reports(i) { 24.0 } else { 8.0 }
-    a.panes[i].wheel += dy
-    let n = std.f32.trunc(a.panes[i].wheel / step).to_i64()
+    let reports = a.reports(i)
+    let page_lines = std.num.max<i64>(a.panes[i].term.rows.to_i64() - 1, 1)
+    let acc = a.panes[i].wheel
+    let n = wheel_steps(mut acc, dy, wheel_mods, page_lines, reports)
+    a.panes[i].wheel = acc
     if n == 0 { return }
-    a.panes[i].wheel -= n.to_f32() * step
     let up = n > 0
     let times = std.num.min<i64>(if up { n } else { -n }, 50)
-    if a.reports(i) {
+    if reports {
         for _ in 0..times { a.report(i, .Press, if up { ghostty.MouseButton.WheelUp } else { ghostty.MouseButton.WheelDown }, false) }
     } else if a.panes[i].term.alternate_screen() && a.panes[i].term.mode(ghostty.MODE_ALT_SCROLL) && (a.mods & ghostty.MOD_SHIFT) == 0 {
         // Full-screen programs have no scrollback; pagers expect arrow keys.

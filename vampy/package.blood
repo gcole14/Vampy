@@ -1,7 +1,7 @@
 /// `vampy`: a terminal for Windows, drawn with `ui` and emulated by libghostty.
 Package {
     name: "vampy"
-    version: "0.0.4"
+    version: "0.0.5"
     entry: "vampy.main"
     deps: [
         Dep { name: "ghostty", allow_ffi: true }
