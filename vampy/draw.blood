@@ -145,7 +145,7 @@ fn paint(a: App, mut v: ui.View<u8>) {
                     v.end_memo(move mg)
                 }
 
-                if a.preedit.len() > 0 && front && cursor is .Some(k) {
+                if a.preedit.len() > 0 && !(a.overlay is .Rename { .. }) && front && cursor is .Some(k) {
                     let m = a.m
                     let x = pane.grid.x.to_f32() + k.col.to_f32() * m.cell_w.to_f32()
                     let y = pane.grid.y.to_f32() + k.row.to_f32() * m.cell_h.to_f32()
@@ -164,6 +164,8 @@ fn paint(a: App, mut v: ui.View<u8>) {
         bar_stamp = mix_stamp(bar_stamp, a.active)
         bar_stamp = mix_stamp(bar_stamp, if a.focused { 1 } else { 0 })
         bar_stamp = mix_stamp(bar_stamp, hover_stamp(a.hover))
+        bar_stamp = mix_stamp(bar_stamp, (a.tab_arrow() + 1).to_u64())
+        bar_stamp = mix_stamp(bar_stamp, if a.tab_drag is .Some(d) && d.moving { 1 } else { 0 })
         bar_stamp = mix_stamp(bar_stamp, a.bar_rev)
         if v.begin_memo("bar", bar_stamp) is .Some(mg) {
             v.stack("bar", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -178,6 +180,7 @@ fn paint(a: App, mut v: ui.View<u8>) {
                 if a.finder is .Some(f) { draw_find(a, p, c, f, mut v) }
                 if a.toast is .Some(t) { draw_toast(a, p, c, t.text, mut v) }
                 match a.overlay {
+                    .Rename { edit, .. } => draw_rename(a, p, c, edit, mut v),
                     .Palette { query, pick, matches } => draw_palette(a, p, c, query, pick, matches, mut v),
                     .Confirm { text } => draw_confirm(a, p, c, text, mut v),
                     .None => {}
@@ -266,7 +269,7 @@ priv fn draw_pane_fg(a: App, p: Pen, c: Chrome, at: u64, fade: u32, under: Optio
             }
             let i: u64 = 0
             while i < cols {
-                let n = if cols - i <= m.chunk[kind] { cols - i } else { std.num.min<u64>(cut_run(s.rows[y].text, from + i, m.chunk[kind]), cols - i) }
+                let n = ascii_piece(s.rows[y].text[from + i..to], m.chunk[kind], a.conf.font_ligatures)
                 let shade = tone
                 if hit is .Some(h) {
                     if h == i { n = 1; shade = ink(bg) } else if h > i { n = std.num.min<u64>(n, h - i) }
@@ -350,8 +353,15 @@ priv fn draw_thumb(a: App, p: Pen, c: Chrome, at: u64, mut v: ui.View<u8>) {
 
 // Title bar
 
-/// What to call a pane: its title, unless that is only the shell's own path.
 fn pane_label(a: App, at: u64) -> str {
+    if a.active < a.tabs.len() && a.tabs[a.active].focus == a.panes[at].id && a.tabs[a.active].name.len() > 0 {
+        return a.tabs[a.active].name.clone()
+    }
+    shell_label(a, at)
+}
+
+/// Use the title unless that is only the shell's own path.
+fn shell_label(a: App, at: u64) -> str {
     let title = a.panes[at].title
     let low = std.text.lower(title)
     let bare = title.len() == 0 || low.ends_with(".exe") || low == "windows powershell" || low == "pwsh" || low == "powershell" || low == "cmd"
@@ -364,13 +374,25 @@ fn pane_label(a: App, at: u64) -> str {
 }
 
 priv fn draw_bar(a: App, p: Pen, c: Chrome, mut v: ui.View<u8>) {
-    let bar = a.px(BAR)
+    let bar = a.bar_height()
+    if bar == 0 { return }
     let line = std.num.max<i32>(1, a.px(1.0))
     p.area(mut v, Area { x: 0, y: bar - line, w: a.w, h: line }, ink(c.rule))
-    for i in 0..std.num.min<u64>(a.tab_areas.len(), a.tabs.len()) {
-        let t = a.tab_areas[i]
+    if a.tab_back.w > 0 {
+        let back = if a.first_tab == 0 { c.rule } else if a.tab_arrow() < 0 { c.text } else { c.dim }
+        let next = if a.first_tab + a.tab_areas.len() == a.tabs.len() { c.rule } else if a.tab_arrow() > 0 { c.text } else { c.dim }
+        let _ = p.label(mut v, "‹", a.tab_back.x + a.px(8.0), 0, bar, true, ink(back))
+        let _ = p.label(mut v, "›", a.tab_forward.x + a.px(8.0), 0, bar, true, ink(next))
+    }
+    let moving = a.tab_drag is .Some(d) && d.moving
+    for slot in 0..a.tab_areas.len() {
+        let i = a.first_tab + slot
+        if i >= a.tabs.len() { break }
+        let t = a.tab_areas[slot]
+        if t.w <= 0 { continue }
         let on = i == a.active
-        let over = a.hover == Hover.Tab { i } || a.hover == Hover.TabClose { i }
+        let over = !moving && (a.hover == Hover.Tab { i } || a.hover == Hover.TabClose { i })
+        if on && moving { p.area(mut v, t, ink(c.select)) }
         let x = t.x + a.px(10.0)
         if a.tabs[i].bell {
             let d = a.px(6.0)
@@ -378,15 +400,16 @@ priv fn draw_bar(a: App, p: Pen, c: Chrome, mut v: ui.View<u8>) {
             x += a.px(13.0)
         }
         let close = a.close_box(i)
-        let room = ((close.x - x).to_f32() * p.k / p.adv).to_u64()
+        let zoom = if a.tabs[i].zoom { a.px(13.0) } else { 0 }
+        let room = (std.num.max<i32>(0, close.x - x - zoom - a.px(3.0)).to_f32() * p.k / p.adv).to_u64()
         let tone = if on && a.focused { c.text } else if on || over { c.dim } else { c.faint }
         let _ = p.label(mut v, clip_text(a.tabs[i].label, room, false), x, 0, bar, false, ink(tone))
-        if over || on && t.w > a.px(90.0) {
+        if close.w > 0 && !moving && (over || on) {
             let hot = a.hover == Hover.TabClose { i }
             let _ = p.label(mut v, "×", close.x + a.px(10.0), 0, bar, false, ink(if hot { c.accent } else { c.faint }))
         }
         if a.tabs[i].zoom {
-            let _ = p.label(mut v, "▣", close.x - a.px(8.0), 0, bar, false, ink(c.accent))
+            let _ = p.label(mut v, "▣", close.x - zoom, 0, bar, false, ink(c.accent))
         }
         draw_underline(a, p, c, Area { x: t.x, y: bar, w: t.w - a.px(2.0), h: 0 }, on, a.tabs[i].progress, mut v)
     }
@@ -498,10 +521,38 @@ priv fn draw_toast(a: App, p: Pen, c: Chrome, text: str, mut v: ui.View<u8>) {
     let _ = p.label(mut v, s, box.x + mark + a.px(12.0), box.y, h, false, ink(c.text))
 }
 
+priv fn draw_rename(a: App, p: Pen, c: Chrome, edit: TabName, mut v: ui.View<u8>) {
+    let bar = a.bar_height()
+    let w = std.num.min<i32>(a.px(460.0), a.w - a.px(32.0))
+    let head = a.px(42.0)
+    let foot = a.px(32.0)
+    let box = Area { x: (a.w - w) / 2, y: bar + a.px(24.0), w, h: head + foot }
+    p.area(mut v, Area { y: bar, w: a.w, h: a.h - bar }, ink(c.ground, 0.55))
+    frame(a, p, c, box, mut v)
+    let x = box.x + stamp(a, p, c, "RENAME", box.x, box.y, head, mut v) + a.px(12.0)
+    let room = std.num.max<i32>(1, ((box.x + w - x - a.px(14.0)).to_f32() * p.k / p.adv).to_i32()).to_u64()
+    let field = if a.preedit.len() > 0 { edit.insert(a.preedit) } else { edit.clone() }
+    let left = clip_text(field.text[..field.caret].clone(), room, true)
+    let before = scalar_count(left)
+    let right = clip_text(field.text[field.caret..].clone(), room - before, false)
+    let shown = "${left}${right}"
+    if field.selected && shown.len() > 0 {
+        p.area(mut v, Area { x, y: box.y + a.px(10.0), w: (scalar_count(shown).to_f32() * p.adv / p.k).to_i32(), h: head - a.px(20.0) }, ink(c.select))
+    } else {
+        let at = x + (before.to_f32() * p.adv / p.k).to_i32()
+        p.area(mut v, Area { x: at, y: box.y + a.px(12.0), w: a.px(1.5), h: head - a.px(24.0) }, ink(c.accent))
+    }
+    if shown.len() == 0 { let _ = p.label(mut v, "automatic title", x + a.px(5.0), box.y, head, false, ink(c.faint)) }
+    else { let _ = p.label(mut v, shown, x, box.y, head, false, ink(c.text)) }
+    let y = box.y + head
+    p.area(mut v, Area { x: box.x, y, w, h: a.px(1.0) }, ink(c.rule))
+    let _ = p.label(mut v, "enter save   esc cancel   clear to reset", box.x + a.px(12.0), y, foot, false, ink(c.dim))
+}
+
 priv fn draw_palette(a: App, p: Pen, c: Chrome, query: str, pick: u64, list: Vec<Command>, mut v: ui.View<u8>) {
     let row = a.px(30.0)
     let head = a.px(42.0)
-    let bar = a.px(BAR)
+    let bar = a.bar_height()
     let w = std.num.min<i32>(a.px(540.0), a.w - a.px(32.0))
     let fits = std.num.max<i32>((a.h - bar - head - a.px(80.0)) / row, 1)
     let show = std.num.min<u64>(std.num.min<u64>(fits.to_u64(), 12), std.num.max<u64>(list.len(), 1))
@@ -536,7 +587,7 @@ priv fn draw_confirm(a: App, p: Pen, c: Chrome, text: str, mut v: ui.View<u8>) {
     let lines = std.text.lines(text)
     let row = a.px(21.0)
     let head = a.px(42.0)
-    let bar = a.px(BAR)
+    let bar = a.bar_height()
     let w = std.num.min<i32>(a.px(600.0), a.w - a.px(32.0))
     let show = std.num.min<u64>(lines.len(), 8)
     let more = lines.len() > show

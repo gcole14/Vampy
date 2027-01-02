@@ -6,6 +6,8 @@ struct Tab {
     focus: u32
     /// Show only the focused pane.
     zoom: bool = false
+    /// An empty name follows the focused shell again.
+    name: str = ""
     /// Cached title bar state so painting does not walk trees or allocate strings.
     label: str = ""
     bell: bool = false
@@ -16,6 +18,7 @@ struct Tab {
 enum Overlay {
     None
     Palette { query: str, pick: u64, matches: Vec<Command> }
+    Rename { pane: u32, edit: TabName }
     /// A paste that could run commands, waiting for a yes.
     Confirm { text: str }
 }
@@ -75,7 +78,14 @@ struct App {
     /// Layout of the active tab.
     placed: Vec<Placed> = []
     dividers: Vec<Divider> = []
+    /// Only visible tabs have rectangles, starting at first_tab.
+    first_tab: u64 = 0
     tab_areas: Vec<Area> = []
+    tab_back: Area = Area {}
+    tab_forward: Area = Area {}
+    tab_wheel: f32 = 0.0
+    tab_drag: Option<TabDrag> = .None
+    last_click: Option<BarClick> = .None
     plus: Area = Area {}
     update_btn: Area = Area {}
     update: UpdateState = .Idle
@@ -122,6 +132,9 @@ struct App {
     /// The font size or scale changed, so cells must be measured again.
     refit: bool = false
     reload_fonts: bool = false
+    styles_needed: u8 = 1
+    repaint_ns: u64 = REPAINT_NS
+    theme_stale: bool = true
     /// Read the config again at this time, or 0.
     reload_ns: u64 = 0
     /// Failed attempts to read a config file that exists.
@@ -146,7 +159,18 @@ priv const RELOAD_TRIES: u32 = 20
 
 fn App.px(a: App, pt: f32) -> i32 { std.f32.round(pt * a.m.scale).to_i32() }
 
-fn App.find_pane(a: App, id: u32) -> Option<u64> { a.panes.find_index(|p| p.id == id) }
+/// IDs increase on append. Closing preserves order, and tab moves never move panes.
+fn App.find_pane(a: App, id: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = a.panes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = a.panes[mid].id
+        if key == id { return .Some(mid) }
+        if key < id { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
 
 fn App.focus_id(a: App) -> u32 { if a.active < a.tabs.len() { a.tabs[a.active].focus } else { 0 } }
 
@@ -169,37 +193,9 @@ fn App.relayout(mut a: App) needs { ghostty.Lib } {
     a.glyphs_stale = true
     a.placed.clear()
     a.dividers.clear()
-    a.tab_areas.clear()
+    a.layout_bar()
     if a.active >= a.tabs.len() { return }
-    let bar = a.px(BAR)
-    let left = a.px(8.0)
-    let plus = a.px(36.0)
-    let btn_text = match a.update {
-        .Available { info } => "UPDATE ${info.version}",
-        .Downloading { .. } => "UPDATING…",
-        _ => "",
-    }
-    let btn_room: i32 = if btn_text.len() > 0 {
-        let bw = (scalar_count(btn_text).to_f32() * a.m.label_adv * a.m.scale).to_i32() + a.px(20.0)
-        let bh = std.num.max<i32>(bar - a.px(12.0), a.px(18.0))
-        let bx = a.w - a.px(CAPTION) - bw - a.px(8.0)
-        if bx > left + plus + a.px(40.0) {
-            a.update_btn = Area { x: bx, y: (bar - bh) / 2, w: bw, h: bh }
-            bw + a.px(12.0)
-        } else {
-            a.update_btn = Area {}
-            0
-        }
-    } else {
-        a.update_btn = Area {}
-        0
-    }
-    let room = std.num.max<i32>(a.w - left - plus - a.px(CAPTION) - btn_room - a.px(24.0), 0)
-    let each = std.num.min<i32>(a.px(TAB_MAX), room / a.tabs.len().to_i32())
-    for i in 0..a.tabs.len() {
-        a.tab_areas.push(Area { x: left + i.to_i32() * each, y: 0, w: each, h: bar })
-    }
-    a.plus = Area { x: left + a.tabs.len().to_i32() * each, y: 0, w: plus, h: bar }
+    let bar = a.bar_height()
 
     let body = Area { x: 0, y: bar, w: a.w, h: std.num.max<i32>(a.h - bar, 1) }
     let gap = std.num.max<i32>(1, a.px(1.0))
@@ -259,7 +255,7 @@ fn App.spawn(mut a: App, cwd: str, area: Area) -> Option<u32> needs { Win, ghost
 }
 
 fn App.new_tab(mut a: App, cwd: str) needs { Win, ghostty.Lib, std.sys.Env } {
-    let bar = a.px(BAR)
+    let bar = if a.tabs.len() == 0 && a.conf.hide_single_tab { 0 } else { a.px(BAR) }
     let .Some(id) = a.spawn(cwd, Area { x: 0, y: bar, w: a.w, h: a.h - bar }) else { return }
     let at = if a.tabs.len() == 0 { 0 } else { a.active + 1 }
     try { a.tabs.insert(at, Tab { tree: Tree.one(id), focus: id })? } catch { std.NotFound {} => { return } }
@@ -349,7 +345,7 @@ fn App.close_pane(mut a: App, id: u32) needs { Win, ghostty.Lib } {
         }
     }
     let gone: Option<Pane> = try { .Some(a.panes.remove(i)?) } catch { std.NotFound {} => .None }
-    match move gone { .Some(p) => p.close(), .None => {} }
+    match move gone { .Some(p) => p.close(a.now), .None => {} }
     if a.tabs.len() == 0 { a.quit = true; return }
     a.focus_moved(old)
     a.relayout()
@@ -374,6 +370,7 @@ fn App.on_output(mut a: App, block: u32, pane: u32, n: u64, error: u32, mut scra
     let h: u64 = if a.panes[i].child is .Some(c) { c.output } else { 0 }
     // Read ahead while this block is being parsed.
     if h == 0 || !a.io.read(h, block) { a.io.release(block) }
+    a.panes[i].repaint_ns = a.repaint_ns
     let ready = a.panes[i].take_output(scratch.view_range(0, got), a.now)
     if got > 16_384 { a.busy = true }
     if a.panes[i].close_ns != 0 { a.panes[i].close_ns = a.now + DRAIN_NS }
@@ -401,8 +398,8 @@ priv fn App.act_on(mut a: App, i: u64) needs { Win, ghostty.Lib } {
         if path.len() > 0 && path != a.panes[i].cwd { a.panes[i].cwd = path; a.tabs_stale = true; a.dirty = true }
     }
     if fx.bell {
-        if !front || !a.focused { a.panes[i].bell = true; a.tabs_stale = true; a.dirty = true }
-        if a.now > a.beep_ns { let _ = Win.message_beep(0); a.beep_ns = a.now + 250_000_000 }
+        if a.conf.visual_bell && (!front || !a.focused) { a.panes[i].bell = true; a.tabs_stale = true; a.dirty = true }
+        if a.conf.audible_bell && a.now > a.beep_ns { let _ = Win.message_beep(0); a.beep_ns = a.now + 250_000_000 }
     }
     if fx.progress is .Some(p) { a.panes[i].progress = p; a.tabs_stale = true; a.dirty = true }
     if fx.clipboard is .Some(text) { a.want_copy = .Some(text.clone()) }
@@ -644,7 +641,7 @@ priv fn App.refresh_tabs(mut a: App) {
     a.tabs_stale = false
     let changed = false
     for i in 0..a.tabs.len() {
-        let label = if a.find_pane(a.tabs[i].focus) is .Some(at) { pane_label(a, at) } else { "" }
+        let label = a.tab_label(i)
         let bell = false
         let progress: ghostty.Progress = .None
         for id in a.tabs[i].tree.panes() {
@@ -668,18 +665,23 @@ fn App.sync(mut a: App) needs { ghostty.Lib } {
     for k in 0..a.placed.len() {
         let pane_id = a.placed[k].pane
         if a.find_pane(pane_id) is .Some(i) {
-            let prev_rev = a.panes[i].screen.grid_rev
             let prev_thumb = a.panes[i].thumb
             a.panes[i].sync(a.now)
             a.panes[i].thumb = a.thumb(i)
             if a.panes[i].thumb != prev_thumb { a.cursor_stale = true }
-            if a.panes[i].screen.grid_rev != prev_rev || a.glyphs_stale {
-                for y in 0..a.panes[i].screen.rows.len() {
-                    for g in a.panes[i].screen.rows[y].glyphs {
-                        ensure_glyph(mut a.m.art, g.cp, a.m.cell_w, a.m.cell_h, a.m.thick)
-                    }
+            let full = a.glyphs_stale || a.panes[i].screen.all_changed
+            let count = if full { a.panes[i].screen.rows.len() } else { a.panes[i].screen.changed_rows.len() }
+            for n in 0..count {
+                let y = if full { n } else { a.panes[i].screen.changed_rows[n].to_u64() }
+                for g in a.panes[i].screen.rows[y].glyphs {
+                    ensure_glyph(mut a.m.art, g.cp, a.m.cell_w, a.m.cell_h, a.m.thick)
+                }
+                if a.styles_needed != 15 {
+                    for r in a.panes[i].screen.rows[y].runs { a.styles_needed |= 1 << (r.style & 3) }
                 }
             }
+            a.panes[i].screen.changed_rows.clear()
+            a.panes[i].screen.all_changed = false
         }
     }
     a.glyphs_stale = false
@@ -697,6 +699,7 @@ fn App.run(mut a: App, action: Action) -> bool needs { Win, ghostty.Lib, std.sys
         .NewWindow => { if !open_window(a.next_dir()) { a.say("could not open a window") } }
         .Close => a.close_pane(a.focus_id()),
         .CloseTab => a.close_tab(a.active),
+        .RenameTab => a.rename_tab(),
         .NextTab => { if a.tabs.len() < 2 { return false }; a.go_tab((a.active + 1) % a.tabs.len()) }
         .PrevTab => { if a.tabs.len() < 2 { return false }; a.go_tab((a.active + a.tabs.len() - 1) % a.tabs.len()) }
         .Tab { n } => { if n.to_u64() > a.tabs.len() || a.tabs.len() < 2 { return false }; a.go_tab(n.to_u64() - 1) }
@@ -704,9 +707,7 @@ fn App.run(mut a: App, action: Action) -> bool needs { Win, ghostty.Lib, std.sys
         .MoveTab { by } => {
             let to = a.active.to_i64() + by.to_i64()
             if to < 0 || to >= a.tabs.len().to_i64() { return true }
-            a.tabs.swap(a.active, to.to_u64())
-            a.active = to.to_u64()
-            a.relayout()
+            a.move_tab(to.to_u64())
         }
         .SplitRight => a.split(true),
         .SplitDown => a.split(false),
@@ -813,22 +814,29 @@ fn App.load_config(mut a: App, force: bool) -> Loaded needs { Win, ghostty.Lib, 
     if read is .None && is_file(a.conf_path) { return .Unreadable }
     let text = read ?? ""
     if !force && text == a.conf_text { return .Same }
-    a.conf = parse_config(text)
+    let c = parse_config(text)
+    let family = c.font_family != a.conf.font_family
+    let metrics = family || c.font_size != a.conf.font_size || c.line_height != a.conf.line_height || c.padding != a.conf.padding
+    let bar = c.hide_single_tab != a.conf.hide_single_tab
+    let colors = !same_colors(c.colors, a.conf.colors)
+    let cursor = c.cursor != a.conf.cursor || c.cursor_blink != a.conf.cursor_blink
+    let history = c.scrollback != a.conf.scrollback
+    if c.command != a.conf.command { a.shell_cache = .None }
+    if c.colors.background != a.conf.colors.background { a.theme_stale = true }
+    a.conf = c
     a.conf_text = text
     a.conf_rev += 1
-    a.bar_rev += 1
-    a.tabs_stale = true
-    a.cursor_stale = true
-    a.glyphs_stale = true
-    a.shell_cache = .None
-    for p in a.panes {
-        p.term.set_colors(a.conf.colors)
-        p.term.set_cursor(a.conf.cursor, a.conf.cursor_blink)
-        p.term.set_scrollback(a.conf.scrollback)
+    a.dirty = true
+    if colors || cursor || history {
+        for i in 0..a.panes.len() {
+            if colors { a.panes[i].term.set_colors(a.conf.colors) }
+            if cursor { a.panes[i].term.set_cursor(a.conf.cursor, a.conf.cursor_blink) }
+            if history { a.panes[i].term.set_scrollback(a.conf.scrollback) }
+            a.panes[i].stale = true
+        }
     }
-    for i in 0..a.panes.len() { a.panes[i].stale = true }
-    a.refit = true
-    a.reload_fonts = true
+    if family { a.reload_fonts = true }
+    if metrics { a.refit = true } else if bar { a.relayout() }
     .Changed
 }
 
@@ -929,4 +937,10 @@ fn App.on_update_event(mut a: App, move ev: UpdateEvent) needs { Win, ghostty.Li
             a.relayout()
         }
     }
+}
+
+fn same_colors(a: ghostty.Colors, b: ghostty.Colors) -> bool {
+    if a.foreground != b.foreground || a.background != b.background || a.cursor != b.cursor { return false }
+    for i in 0..16 { if a.ansi[i] != b.ansi[i] { return false } }
+    true
 }

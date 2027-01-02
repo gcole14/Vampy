@@ -1,7 +1,7 @@
 /// `vampy`: a terminal for Windows, drawn with `ui` and emulated by libghostty.
 Package {
     name: "vampy"
-    version: "0.0.5"
+    version: "0.1.0"
     entry: "vampy.main"
     deps: [
         Dep { name: "ghostty", allow_ffi: true }
@@ -10,6 +10,10 @@ Package {
     ]
     ffi: Ffi {
         symbols: [
+            "vampy_window_open", "vampy_window_restore", "vampy_window_place", "vampy_window_start",
+            "vampy_window_save", "vampy_window_close", "vampy_window_queue", "vampy_window_drain",
+            "vampy_window_tick", "vampy_window_drop", "DragQueryFileW", "DragFinish", "QueryFullProcessImageNameW",
+            "GetSystemTimeAsFileTime", "IsIconic", "VirtualFree",
             "GetLastError", "SetLastError", "CloseHandle", "GetCurrentProcessId", "VirtualAlloc", "RtlMoveMemory",
             "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus",
             "CreateEventW", "SetEvent", "WaitForSingleObject",
@@ -25,8 +29,10 @@ Package {
             "blood_ui_post_event", "ui_win_hwnd_for_host", "blood_win_set_titlebar",
         ]
         windows: Link {
+            c_sources: ["window.c"]
+            c_flags: ["-std=c23"]
             // Builds the Visual C++ runtime in, since a fresh Windows does not have vcruntime140.dll.
-            libs: ["libvcruntime", "user32", "shell32", "winhttp"]
+            libs: ["libvcruntime", "user32", "shell32", "winhttp", "comctl32", "advapi32"]
             // No console window of its own.
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }

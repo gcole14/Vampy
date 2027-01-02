@@ -5,10 +5,12 @@
 namespace vampy
 
 struct Live {
+    native: NativeWindow = NativeWindow {}
     sh: ui.Window
     scene: ui.Scene<u8>
     app: App
     shown: bool = false
+    styles_loaded: u8 = 1
     /// Render offscreen, for tests and screenshots.
     offscreen: bool = false
     drawn_ns: u64 = 0
@@ -32,11 +34,17 @@ fn Live.refit(mut l: Live) needs { ui.WindowHost, ghostty.Lib, Win } {
         let family = l.app.conf.font_family.clone()
         let fonts = load_fonts(mut l.sh, family, l.home)
         l.app.m.faces = fonts.faces
+        l.styles_loaded = if fonts.bundled { 1 } else { 15 }
+        l.app.styles_needed = 1
         if !fonts.found && l.app.conf.problems.len() == 0 { l.app.say("no font named ${family}, using the built-in one") }
+    }
+    if l.app.theme_stale {
+        l.app.theme_stale = false
         let c = l.app.conf.colors.background
         let light = c.r.to_u32() * 3 + c.g.to_u32() * 6 + c.b.to_u32() > 1280
         let _ = l.sh.set_theme(if light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark })
     }
+    if !l.app.refit && !l.app.reload_fonts && l.scale() == l.app.m.scale { return }
     l.app.reload_fonts = false
     l.app.refit = false
     let next_rev = l.app.m.rev + 1
@@ -47,6 +55,7 @@ fn Live.refit(mut l: Live) needs { ui.WindowHost, ghostty.Lib, Win } {
         let hz = monitor_refresh_hz(Win.hwnd_for_host(l.sh.host_handle()))
         std.num.clamp<u64>(1_000_000_000 / hz.to_u64() - 1_000_000, 4_000_000, 16_000_000)
     }
+    l.app.repaint_ns = std.num.min<u64>(REPAINT_NS, l.frame_ns + 1_000_000)
     l.app.relayout()
 }
 
@@ -61,13 +70,15 @@ fn Live.resized(mut l: Live, w_pt: f32, h_pt: f32) needs { ui.WindowHost, ghostt
 priv fn ignore(mut _a: App, move _m: u8, move cmds: ui.Cmds<u8>) -> ui.Cmds<u8> { cmds }
 
 fn Live.frame(mut l: Live) needs { ui.WindowHost, ghostty.Lib, Win } {
-    if l.app.refit { l.refit() }
+    if l.app.refit || l.app.theme_stale { l.refit() }
     if l.app.dirty {
         l.app.sync()
+        l.ensure_styles()
         l.app.dirty = false
         l.scene.invalidate()
         let kind = l.scene.step_host_with(l.app, mut l.sh, paint)
         l.present(kind)
+        l.sync_viewport()
         l.frames += 1
     } else if l.sh.has_pending_submit() { l.present(.Idle) }
     if l.app.chrome_stale { l.sync_chrome() }
@@ -90,12 +101,11 @@ priv fn Live.sync_chrome(mut l: Live) needs { ui.WindowHost, Win } {
     if l.app.focus_index() is .Some(i) { let _ = l.sh.set_title(pane_label(l.app, i)) }
     let k = 1.0 / l.app.m.scale
     let keep: Vec<f32> = []
-    for t in l.app.tab_areas { keep.push(t.x.to_f32() * k); keep.push(0.0); keep.push(t.w.to_f32() * k); keep.push(BAR) }
-    let q = l.app.plus
-    keep.push(q.x.to_f32() * k); keep.push(0.0); keep.push(q.w.to_f32() * k); keep.push(BAR)
+    let q = l.app.tab_controls()
+    if q.w > 0 { keep.push(q.x.to_f32() * k); keep.push(0.0); keep.push(q.w.to_f32() * k); keep.push(BAR) }
     let u = l.app.update_btn
     if u.w > 0 { keep.push(u.x.to_f32() * k); keep.push(0.0); keep.push(u.w.to_f32() * k); keep.push(BAR) }
-    let _ = Win.set_titlebar(Win.hwnd_for_host(l.sh.host_handle()), BAR, 0, keep.view_of(), (keep.len() / 4).to_u32())
+    let _ = Win.set_titlebar(Win.hwnd_for_host(l.sh.host_handle()), if l.app.bar_height() == 0 { 0.0 } else { BAR }, 0, keep.view_of(), (keep.len() / 4).to_u32())
 }
 
 /// Keeps the input-method window beside the cursor.
@@ -117,7 +127,7 @@ priv fn Live.sync_ime(mut l: Live) needs { ui.WindowHost } {
 @c_fn("vampy_live_cb")
 pub fn on_live(_host: u64, ev: ui.engine.HostEvent, id: u64) -> u64 needs { ui.WindowHost, ghostty.Lib, Win } {
     if id == 0 || ev.kind != ui.engine.EV_RESIZE { return 0 }
-    let l = std.hot.box_take<Live>(id)
+    let .Some(l) = std.hot.try_box_take<Live>(id) else { return 0 }
     l.resized(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
     l.frame()
     std.hot.box_put<Live>(id, move l)
@@ -165,6 +175,7 @@ fn Live.on_event(mut l: Live, e: ui.engine.HostEvent, mut scratch: std.bytes.Byt
             let on = e.kind == 13
             if on != l.app.focused {
                 l.app.focused = on
+                if !on { l.app.cancel_tab_gesture() }
                 l.app.dirty = true
                 l.app.eaten.clear()
                 l.app.report_focus(l.app.focus_id(), on)
@@ -218,6 +229,7 @@ struct Args {
     config: str = ""
     /// Render offscreen, save this PNG and exit.
     shot: str = ""
+    timings: str = ""
     keys: str = ""
     wait_ms: u64 = 1500
     problem: str = ""
@@ -231,12 +243,13 @@ fn parse_args(words: Vec<str>) -> Args {
         match words[i] {
             "--dir" => { a.dir = next; i += 1 }
             "--config" => { a.config = next; i += 1 }
+            "--timings" => { a.timings = next; i += 1 }
             "--screenshot" => { a.shot = next; i += 1 }
             "--keys" => { a.keys = next; i += 1 }
             "--wait" => { a.wait_ms = std.text.parse_u64(next) ?? 1500; i += 1 }
             "-e" => {
                 let rest: Vec<str> = []
-                for j in (i + 1)..words.len() { rest.push(if words[j].contains(" ") { "\"${words[j]}\"" } else { words[j].clone() }) }
+                for j in (i + 1)..words.len() { rest.push(quote_windows_arg(words[j])) }
                 a.command = std.text.join(rest, " ")
                 return a
             }
@@ -248,8 +261,9 @@ fn parse_args(words: Vec<str>) -> Args {
 }
 
 /// Where new shells start: the directory Vampy was started in, unless that is just where it lives.
-priv fn start_dir(asked: str, home: str) -> str needs { Win, std.sys.Env, std.sys.Process, std.sys.FsSys } {
+priv fn start_dir(asked: str, configured: str, home: str) -> str needs { Win, std.sys.Env, std.sys.Process, std.sys.FsSys } {
     if is_dir(asked) { return asked.clone() }
+    if is_dir(configured) { return configured.clone() }
     let here = std.sys.cwd() ?? ""
     let exe = std.sys.Process.self_path() ?? ""
     let low = std.text.lower(here)
@@ -259,7 +273,7 @@ priv fn start_dir(asked: str, home: str) -> str needs { Win, std.sys.Env, std.sy
 
 pub fn main() -> u8 {
     provide {
-        Win, ui.WindowHost, ghostty.Lib, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess,
+        Win, WindowApi, ui.WindowHost, ghostty.Lib, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess,
         std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         try { start(parse_args(std.os.args()))? } catch {
@@ -270,7 +284,8 @@ pub fn main() -> u8 {
     }
 }
 
-fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ghostty.VtError } {
+fn start(args: Args) -> u8 needs { Win, WindowApi, std.sys.FsSys, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, ghostty.VtError } {
+    let startup = std.sys.Clock.now()
     let home = std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\"
     let conf_path = if args.config.len() > 0 { args.config.clone() } else {
         "${std.sys.Env.var_non_empty("APPDATA") ?? home}\\vampy\\vampy.conf"
@@ -299,32 +314,39 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
     let l = Live { sh, scene, app, offscreen, home: folder_of(std.sys.Process.self_path() ?? "") }
 
     // Size the window to the configured number of cells.
+    let saved = l.open_window_hook()
     l.refit()
     let m = l.app.m
     let w = std.f32.ceil((l.app.conf.cols.to_i32() * m.cell_w + 2 * m.pad).to_f32() / m.scale)
-    let h = std.f32.ceil((l.app.conf.rows.to_i32() * m.cell_h + 2 * m.pad).to_f32() / m.scale) + BAR
+    let h = std.f32.ceil((l.app.conf.rows.to_i32() * m.cell_h + 2 * m.pad).to_f32() / m.scale) + (if l.app.conf.hide_single_tab { 0.0 } else { BAR })
+    // A size asked for in the config wins over the one last used.
+    let usual = default_config()
+    if saved is .Some(size) && l.app.conf.cols == usual.cols && l.app.conf.rows == usual.rows { w = size.0; h = size.1 }
     if l.sh.window_display() is .Some(d) {
         w = std.f32.min(w, d.visible.lane(2))
         h = std.f32.min(h, d.visible.lane(3))
     }
     l.sh.set_logical_size(w.to_u32(), h.to_u32())
+    if !offscreen { WindowApi.place(l.native.handle) }
     l.app.w = std.f32.round(w * m.scale).to_i32()
     l.app.h = std.f32.round(h * m.scale).to_i32()
     l.scene.input_with(mut l.app, ui.Input.Resize { width: w, height: h }, paint, ignore)
-    l.app.new_tab(start_dir(args.dir, l.app.home))
+    l.app.new_tab(start_dir(args.dir, l.app.conf.directory, l.app.home))
     l.app.watch_config()
-    if !offscreen && l.app.conf.auto_update { l.app.request_update_check(false) }
     if args.problem.len() > 0 { l.app.say(args.problem) }
     else if l.app.conf.problems.len() > 0 { l.app.say("vampy.conf ${l.app.conf.problems[0]}") }
 
     scope {
-        let worker = fork { io_forward(port, base, host, quit_ev) }
+        let window = l.native.handle
+        let worker = fork { window_forward(window, port, base, host, quit_ev) }
         let id = std.hot.box_new<Live>(move l)
-        run_loop(id, host, quit_ev, args)
+        if window != 0 { WindowApi.start(window, id, WindowApi.tick_cb()) }
+        run_loop(id, host, quit_ev, args, startup)
         let done = std.hot.box_into_inner<Live>(id)
         done.app.io.shut_down()
         done.sh.close()
         std.tasks.Task.join_ok(move worker)
+        if window != 0 { WindowApi.close(window) }
         done.app.io.close()
     }
     0
@@ -334,15 +356,19 @@ fn start(args: Args) -> u8 needs { Win, std.sys.FsSys, ui.WindowHost, ghostty.Li
 /// background request is still winding down.
 priv fn Live.leave(mut l: Live) needs { Win, ui.WindowHost, ghostty.Lib } {
     if !l.offscreen { l.sh.set_visible(false) }
-    while l.app.panes.len() > 0 { try { let p = l.app.panes.pop()?; p.close() } catch { std.NotFound {} => { break } } }
+    while l.app.panes.len() > 0 { try { let p = l.app.panes.pop()?; p.close(l.app.now) } catch { std.NotFound {} => { break } } }
 }
 
-priv fn run_loop(id: u64, host: u64, quit_ev: u64, args: Args) needs { Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn run_loop(id: u64, host: u64, quit_ev: u64, args: Args, startup: u64) needs { Win, WindowApi, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let scratch = std.bytes.Bytes.zeroed(BLOCK_CAP)
     let began = std.sys.Clock.now()
     let keys = args.keys.clone()
     let wait: u64 = 0
+    let auto_pending = args.shot.len() == 0
+    let first_ns: u64 = 0
+    let ready_ns: u64 = 0
+    let idle_frames: u64 = 0
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         loop {
@@ -353,12 +379,19 @@ priv fn run_loop(id: u64, host: u64, quit_ev: u64, args: Args) needs { Win, ui.W
             let l = std.hot.box_take<Live>(id)
             l.app.now = std.sys.Clock.now()
             for i in 0..n {
+                if l.window_event(events.get(i), mut scratch) { continue }
                 l.on_event(events.get(i), mut scratch)
                 if l.app.quit { break }
             }
             let next = if l.app.quit { 0 } else { l.app.tick() }
             if !l.app.quit {
                 l.settle()
+                if auto_pending && l.shown {
+                    auto_pending = false
+                    if l.app.conf.auto_update && l.app.update is .Idle && automatic_check_due(l.app.conf.update_hours) {
+                        l.app.request_update_check(false)
+                    }
+                }
                 if l.app.want_update_check {
                     l.app.want_update_check = false
                     let manual = l.app.update_manual
@@ -376,19 +409,32 @@ priv fn run_loop(id: u64, host: u64, quit_ev: u64, args: Args) needs { Win, ui.W
                 }
             }
             let age = l.app.now - l.drawn_ns
-            if !l.app.quit && (l.app.dirty || l.app.refit || l.app.chrome_stale || l.sh.has_pending_submit()) {
+            let pending = l.app.dirty || l.app.refit || l.app.chrome_stale || l.sh.has_pending_submit()
+            let minimized = pending && l.shown && !l.app.focused && Win.is_iconic(Win.hwnd_for_host(host)) != 0
+            if !l.app.quit && pending && !minimized {
                 if age >= l.frame_ns || n < 64 && !l.app.busy {
                     l.frame()
                     l.drawn_ns = std.sys.Clock.now()
-                    wait = if l.sh.has_pending_submit() { 1 } else { next }
+                    wait = if auto_pending && l.shown { 0 } else if l.sh.has_pending_submit() { 1 } else { next }
                 } else { wait = std.num.min<u64>(next, (l.frame_ns - age + 999_999) / 1_000_000) }
             } else { wait = next }
             l.app.busy = false
             if args.shot.len() > 0 {
                 wait = std.num.min<u64>(wait, 10)
                 let up = (std.sys.Clock.now() - began) / 1_000_000
+                if args.timings.len() > 0 {
+                    if first_ns == 0 && l.frames > 0 { first_ns = l.drawn_ns - startup }
+                    if ready_ns == 0 && l.app.focus_index() is .Some(i) {
+                        if l.app.panes[i].screen.rows.any(|r| r.text.contains("VAMPY_READY")) { ready_ns = std.sys.Clock.now() - startup }
+                    }
+                    if up <= args.wait_ms / 2 { idle_frames = l.frames }
+                }
                 if keys.len() > 0 && up > args.wait_ms / 2 { l.app.type_keys(keys); keys = "" }
                 if up > args.wait_ms {
+                    if args.timings.len() > 0 {
+                        let report = "${first_ns},${ready_ns},${l.frames},${l.frames - idle_frames},${l.app.panes.len()}"
+                        try { std.sys.write_text(args.timings, report)? } catch { std.sys.IoError { .. } => l.app.say("could not write ${args.timings}") }
+                    }
                     l.app.dirty = true
                     l.frame()
                     let _ = l.sh.screenshot(args.shot)
@@ -398,6 +444,7 @@ priv fn run_loop(id: u64, host: u64, quit_ev: u64, args: Args) needs { Win, ui.W
             let quit = l.app.quit || !l.sh.is_open()
             if quit {
                 let _ = Win.set_event(quit_ev)
+                l.save_window()
                 l.leave()
             }
             std.hot.box_put<Live>(id, move l)
@@ -423,4 +470,19 @@ priv fn App.type_keys(mut a: App, script: str) needs { Win, ghostty.Lib, std.sys
             rest = from_scalars(tail)
         }
     }
+}
+
+/// Reconstruct argv for a Windows CRT child, including empty arguments and quoted trailing slashes.
+fn quote_windows_arg(word: str) -> str {
+    if word.len() > 0 && !word.contains(" ") && !word.contains("\t") && !word.contains("\"") { return word.clone() }
+    let out: Vec<u32> = [34]
+    let slashes: u64 = 0
+    for c: u32 in word.chars() {
+        if c == 34 { for _ in 0..slashes { out.push(92) }; out.push(92) }
+        out.push(c)
+        slashes = if c == 92 { slashes + 1 } else { 0 }
+    }
+    for _ in 0..slashes { out.push(92) }
+    out.push(34)
+    from_scalars(out)
 }

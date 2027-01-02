@@ -3,6 +3,7 @@
 namespace vampy
 
 struct Config {
+    font_ligatures: bool = false
     font_family: str = ""
     font_size: f32 = 15.0
     line_height: f32 = 1.25
@@ -21,6 +22,13 @@ struct Config {
     copy_on_select: bool = false
     confirm_paste: bool = true
     auto_update: bool = true
+    update_hours: u64 = 24
+    hide_single_tab: bool = false
+    remember_window_size: bool = true
+    remember_window_position: bool = true
+    powershell_tab_suggestions: bool = true
+    audible_bell: bool = true
+    visual_bell: bool = true
     binds: Vec<Bind> = []
     /// Problems found while parsing, ready to show.
     problems: Vec<str> = []
@@ -93,6 +101,7 @@ priv enum SetResult { Ok, Unknown, Bad }
 
 priv fn Config.set(mut c: Config, key: str, value: str) -> SetResult {
     match key {
+        "font-ligatures" => match parse_flag(value) { .Some(v) => { c.font_ligatures = v; .Ok }, .None => .Bad },
         "font-family" => { c.font_family = value.clone(); .Ok }
         "font-size" => match parse_number(value, 6.0, 72.0) { .Some(v) => { c.font_size = v; .Ok }, .None => .Bad },
         "line-height" => match parse_number(value, 0.8, 3.0) { .Some(v) => { c.line_height = v; .Ok }, .None => .Bad },
@@ -117,6 +126,19 @@ priv fn Config.set(mut c: Config, key: str, value: str) -> SetResult {
         "copy-on-select" => match parse_flag(value) { .Some(v) => { c.copy_on_select = v; .Ok }, .None => .Bad },
         "clipboard-paste-protection" => match parse_flag(value) { .Some(v) => { c.confirm_paste = v; .Ok }, .None => .Bad },
         "auto-update" => match parse_flag(value) { .Some(v) => { c.auto_update = v; .Ok }, .None => .Bad },
+        "update-interval" => {
+            if !value.ends_with("h") { return .Bad }
+            let h = std.text.parse_u64(value[..value.len() - 1]) ?? 0
+            if h < 1 || h > 8760 { return .Bad }
+            c.update_hours = h
+            .Ok
+        }
+        "hide-single-tab" => match parse_flag(value) { .Some(v) => { c.hide_single_tab = v; .Ok }, .None => .Bad },
+        "remember-window-size" => match parse_flag(value) { .Some(v) => { c.remember_window_size = v; .Ok }, .None => .Bad },
+        "remember-window-position" => match parse_flag(value) { .Some(v) => { c.remember_window_position = v; .Ok }, .None => .Bad },
+        "powershell-tab-suggestions" => match parse_flag(value) { .Some(v) => { c.powershell_tab_suggestions = v; .Ok }, .None => .Bad },
+        "audible-bell" => match parse_flag(value) { .Some(v) => { c.audible_bell = v; .Ok }, .None => .Bad },
+        "visual-bell" => match parse_flag(value) { .Some(v) => { c.visual_bell = v; .Ok }, .None => .Bad },
         "keybind" => c.set_bind(value),
         _ => .Unknown,
     }
@@ -158,11 +180,16 @@ const CONFIG_TEMPLATE: str = """
 ## Any installed monospaced font. Default: OpenMono, which comes with Vampy.
 # font-family = Cascadia Mono
 # font-size = 15
+## Allow programming operator ligatures in fonts which support them.
+# font-ligatures = false
 # line-height = 1.25
 # window-padding = 12
-## Size of a new window, in cells.
+## Size of a new window, in cells. Changing either turns off remember-window-size.
 # window-width = 110
 # window-height = 30
+# remember-window-size = true
+# remember-window-position = true
+# hide-single-tab = false
 
 # foreground = #e6e6e6
 # background = #0a0a0a
@@ -178,14 +205,19 @@ const CONFIG_TEMPLATE: str = """
 ## Default: PowerShell 7, then Windows PowerShell, then cmd.
 # command = pwsh -NoLogo
 # working-directory = C:\\src
-## Lets new tabs open in the current directory and enables jumping between prompts. In PowerShell 7,
-## also makes Tab take the grey suggestion.
+## Lets new tabs open in the current directory and enables jumping between prompts.
 # shell-integration = true
+## With integration enabled, let PowerShell 7 accept a grey suggestion with Tab.
+# powershell-tab-suggestions = true
 ## Bytes per pane.
 # scrollback-limit = 33554432
 # copy-on-select = false
 # clipboard-paste-protection = true
+# audible-bell = true
+# visual-bell = true
 # auto-update = true
+## Time between automatic checks, 1h to 8760h.
+# update-interval = 24h
 
 ## Use =none to give a key back to the program. Command names are listed in README.md.
 # keybind = ctrl+shift+d=split_right

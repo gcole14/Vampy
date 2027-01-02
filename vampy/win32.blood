@@ -16,6 +16,9 @@ priv struct ProcessInfo { process: u64 = 0, thread: u64 = 0, pid: u32 = 0, tid: 
 
 /// Shareable: completion ports, pipes and `blood_ui_post_event` are all safe from any thread.
 pub shareable extern service Win {
+    priv fn file_time(mut stamp: u64) = "GetSystemTimeAsFileTime"
+    priv fn is_iconic(hwnd: Option<WinPtr>) -> i32 = "IsIconic"
+    priv fn virtual_free(at: Option<WinPtr>, size: u64, kind: u32) -> i32 = "VirtualFree"
     priv fn last_error() -> u32 = "GetLastError"
     priv fn set_last_error(code: u32) = "SetLastError"
     priv fn close_handle(h: u64) -> i32 = "CloseHandle"

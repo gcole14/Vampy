@@ -275,3 +275,24 @@ fn launch_update_installer(path: str, is_zip: bool) -> bool needs { Win, std.sys
     let args = std.sys.utf8_to_utf16_nul("/c \"${script_path}\"")
     Win.shell_execute(0, verb.view_of(), file.view_of(), .Some(args.view_of()), .None, 0) > 32
 }
+
+/// Time in seconds since the Windows epoch. A clock rollback must not suppress updates forever.
+fn due_at(now: u64, last: u64, hours: u64) -> bool {
+    last == 0 || now < last || now - last >= hours * 3600
+}
+
+fn automatic_check_due(hours: u64) -> bool needs { Win, std.sys.Env, std.sys.Fs } {
+    let .Some(root) = std.sys.Env.var_non_empty("LOCALAPPDATA") else { return false }
+    let dir = "${root}\\Vampy"
+    let path = "${dir}\\last-check"
+    let stamp: u64 = 0
+    Win.file_time(mut stamp)
+    let now = stamp / 10_000_000
+    let last = std.text.parse_u64(std.sys.Fs.read_text(path) ?? "") ?? 0
+    if !due_at(now, last, hours) { return false }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path, "${now}")?
+    } catch { std.sys.IoError { .. } => { return false } }
+    true
+}

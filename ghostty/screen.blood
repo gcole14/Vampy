@@ -55,6 +55,9 @@ pub struct Screen {
     pub cursor: Option<Cursor> = .None
     /// Counts rebuilt rows, for tests and the frame-time overlay.
     pub rebuilt: u64 = 0
+    /// Accumulate between paints, including when two console redraws arrive in one frame.
+    pub changed_rows: Vec<u16> = []
+    pub all_changed: bool = false
     /// Incremented when row contents or default colours change (not on cursor-only moves).
     pub grid_rev: u64 = 0
     priv row_cells: Vec<u64> = []
@@ -205,6 +208,8 @@ pub fn Terminal.sync(term: Terminal, mut screen: Screen) -> bool needs { Lib } {
     }
     let any_rebuilt = false
     if full {
+        screen.all_changed = true
+        screen.changed_rows.clear()
         let y: u64 = 0
         while y < screen.rows.len() && Lib.rows_next(term.rows_it) {
             term.build_row(mut screen, y, colors)
@@ -218,6 +223,10 @@ pub fn Terminal.sync(term: Terminal, mut screen: Screen) -> bool needs { Lib } {
             let y = ry.to_u64()
             if y < screen.rows.len() {
                 term.build_row(mut screen, y, colors)
+                if !screen.all_changed {
+                    if screen.changed_rows.len() < screen.rows.len() { screen.changed_rows.push(ry) }
+                    else { screen.all_changed = true; screen.changed_rows.clear() }
+                }
                 screen.rebuilt += 1
                 any_rebuilt = true
             }

@@ -93,7 +93,9 @@ pub fn Input.key(mut input: Input, term: Terminal, k: Key, mut into: std.bytes.B
     let _ = Lib.key_set_unshifted(ev, k.unshifted)
     let _ = Lib.key_set_win32(ev, CWin32Key { vk: k.win32.vk, scan: k.win32.scan, extended: k.win32.extended, has_char: k.win32.ch != 0, ch: k.win32.ch })
     let text = std.bytes.Bytes.with_capacity(4)
-    if k.cp >= 32 && k.cp != 127 { text.push_scalar(k.cp) }
+    if k.action != .Release && k.cp >= 32 && k.cp != 127 && k.cp <= 0x10ffff && !(k.cp >= 0xd800 && k.cp <= 0xdfff) {
+        text.push_scalar(k.cp)
+    }
     if text.len() > 0 { Lib.copy_out(.Some(input.text), text.view_of(), text.len()) }
     let _ = Lib.key_set_utf8(ev, CString { ptr: input.text.raw, len: text.len() })
     let n: u64 = 0
@@ -103,6 +105,17 @@ pub fn Input.key(mut input: Input, term: Terminal, k: Key, mut into: std.bytes.B
         Lib.key_encode(input.key_enc, ev, mut out, mut n)
     }
     if code == 0 && n <= cap { into.push_bytes(input.out.view_range(0, n)) }
+}
+
+/// A composition has no physical key. In Win32 input mode send VK_PACKET records
+/// for each UTF-16 code unit, including both halves of supplementary characters.
+pub fn Terminal.commit_text(term: Terminal, s: str, mut into: std.bytes.Bytes) needs { Lib } {
+    if !term.mode(MODE_WIN32_INPUT) { into.push_str(s); return }
+    let units = std.sys.utf8_to_utf16_nul(s)
+    for i in 0..(units.len() - 1) {
+        let ch = units[i]
+        into.push_str("\x1b[231;0;${ch};1;0;1_\x1b[231;0;${ch};0;0;1_")
+    }
 }
 
 /// `x`/`y` are pixels from the grid's top-left corner. `held` is whether any button is down.

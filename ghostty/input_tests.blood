@@ -1,0 +1,31 @@
+namespace ghostty
+
+test "keyboard protocols distinguish repeats and releases and reset between panes" {
+    provide { Lib } {
+        let term = Terminal.open(Options {}, plain_colors())?
+        let plain = Terminal.open(Options {}, plain_colors())?
+        let input = Input.open()?
+        let out = std.bytes.Bytes.new()
+        feed(term, "\x1b[>11u")
+        let k = Key { key: KEY_A, unshifted: 'a', cp: 'a', win32: Win32Key { vk: 65, scan: 30, ch: 97 } }
+        input.key(term, k, mut out)
+        k.action = .Repeat
+        input.key(term, k, mut out)
+        k.action = .Release
+        k.cp = 0
+        input.key(term, k, mut out)
+        assert out.to_str()? == "\x1b[97u\x1b[97;1:2u\x1b[97;1:3u"
+        out.clear()
+        feed(term, "\x1b[<u\x1b[?9001h")
+        input.key(term, k, mut out)
+        input.key(plain, k, mut out)
+        assert out.to_str()? == "\x1b[65;30;97;0;0;1_"
+        out.clear()
+        input.key(plain, Key { cp: 0x20ac, unshifted: 'e', key: KEY_A + 4 }, mut out)
+        input.key(plain, Key { cp: 0x1f642 }, mut out)
+        assert out.to_str()? == "€🙂"
+        input.close()
+        plain.close()
+        term.close()
+    }
+}

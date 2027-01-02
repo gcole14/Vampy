@@ -29,6 +29,24 @@ fn folder_of(path: str) -> str {
 
 priv fn is_mark(b: u8) -> bool { b > 0x20 && b < 0x7F && !(b >= 0x30 && b <= 0x39) && !((b | 0x20) >= 0x61 && (b | 0x20) <= 0x7A) }
 
+/// Blood uses DirectWrite's default font features. A run boundary between adjacent punctuation
+/// stops programming ligatures such as `->` and `!=`, while keeping ordinary text batched.
+/// Only called on a nonempty ASCII run, so byte offsets here are also cell offsets.
+fn ascii_piece(run: [u8], limit: u64, ligatures: bool) -> u64 {
+    if ligatures {
+        if run.len() <= limit { return run.len() }
+        return cut_run(run, 0, limit)
+    }
+    let n = std.num.min<u64>(run.len(), limit)
+    let prev = false
+    for i in 0..n {
+        let mark = is_mark(run[i])
+        if mark && prev { return i }
+        prev = mark
+    }
+    n
+}
+
 /// How many of the bytes from `at` to draw as one piece, given room for about `n`. Never ends inside
 /// a ligature such as `=>`, and keeps a line typed as `----`, `====` or `____` whole, since a cut
 /// would show as a gap. A long line may exceed `n`.

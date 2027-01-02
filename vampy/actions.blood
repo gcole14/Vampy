@@ -7,6 +7,7 @@ enum Action {
     NewWindow
     Close
     CloseTab
+    RenameTab
     NextTab
     PrevTab
     Tab { n: u8 }
@@ -40,11 +41,12 @@ enum Action {
 
 struct Command { action: Action, name: str, label: str }
 
-priv const COMMANDS: [(Action, str, str); 43] = [
+priv const COMMANDS: [(Action, str, str); 44] = [
     (.NewTab, "new_tab", "new tab"),
     (.NewWindow, "new_window", "new window"),
     (.Close, "close", "close pane"),
     (.CloseTab, "close_tab", "close tab"),
+    (.RenameTab, "rename_tab", "rename tab"),
     (.NextTab, "next_tab", "next tab"),
     (.PrevTab, "previous_tab", "previous tab"),
     (.LastTab, "last_tab", "last tab"),

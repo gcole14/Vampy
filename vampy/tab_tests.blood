@@ -1,0 +1,144 @@
+namespace vampy
+
+/// Exercise the real layout and event paths without starting shells or opening windows.
+priv fn tab_app(count: u32, width: i32) -> App needs { Win, ghostty.Lib } fails { std.sys.IoError, ghostty.VtError } {
+    let a = App { conf: default_config(), io: Io.open()?, input: ghostty.Input.open()?, w: width, h: 300 }
+    for n in 0..count {
+        let id = n + 1
+        let term = ghostty.Terminal.open(ghostty.Options { cols: 40, rows: 10 }, a.conf.colors)?
+        a.panes.push(Pane { id, term, title: "shell ${id}", told: (40, 10), started_ns: 0 })
+        a.tabs.push(Tab { tree: Tree.one(id), focus: id })
+    }
+    a.relayout()
+    a
+}
+
+priv fn finish_tabs(move a: App) needs { Win, ghostty.Lib } {
+    while a.tabs.len() > 0 { a.close_tab(0) }
+    a.input.close()
+    a.io.close()
+}
+
+test "tab UI double click rename survives shell changes, escape cancels and blank resets" {
+    provide { Win, ghostty.Lib, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let a = tab_app(2, 900)?
+        assert parse_action("rename_tab") is .Some(act) && act == Action.RenameTab
+        assert palette_matches("rename")[0].action == Action.RenameTab
+        a.on_move(a.tab_areas[1].x + 20, 12, 0)
+        a.on_down(0, 10)
+        a.on_up(0)
+        assert a.active == 1 && a.overlay is .None
+        a.on_down(0, 100_000_000)
+        a.on_up(0)
+        assert a.overlay is .Rename { edit, .. } && edit.selected && edit.text == "shell 2"
+        a.on_clipboard("  my\r\n tab  ")
+        a.on_key(13, 28, 0, false)
+        assert a.overlay is .None && a.tabs[1].name == "my tab"
+        a.panes[1].title = "new title"
+        a.sync()
+        assert a.tabs[1].label == "my tab" && pane_label(a, 1) == "my tab"
+        assert a.run(.RenameTab)
+        a.on_text(0, 'x', 0, false)
+        a.on_key(27, 1, 0, false)
+        assert a.tabs[1].name == "my tab"
+        assert a.run(.RenameTab)
+        a.on_key(127, 14, 0, false)
+        a.on_key(13, 28, 0, false)
+        assert a.tab_label(1) == "new title"
+        assert a.run(.RenameTab)
+        a.close_tab(1)
+        assert a.overlay is .None && a.tabs[0].name == ""
+        finish_tabs(move a)
+    }
+}
+
+test "tab UI Unicode editing and paste respect caret and label limits" {
+    let e = TabName { text: "old", selected: true }
+    e = e.insert("éλ🌙")
+    assert e.caret == e.text.len()
+    e = e.key(0xF702, 0).key(127, 0).insert("x")
+    assert e.text == "éx🌙" && e.caret == "éx".len()
+    e = e.key(0xF728, 0)
+    assert e.text == "éx"
+    assert e.insert("👩‍💻").key(127, 0).text == "éx"
+    let many: Vec<u32> = []
+    for _ in 0..300 { many.push('x') }
+    e = e.key(0xF729, 0).insert(from_scalars(many))
+    assert scalar_count(e.text) == 256 && e.text.ends_with("éx") && e.caret == 254
+}
+
+test "tab UI drag preserves intervening order and middle click closes a background tab" {
+    provide { Win, ghostty.Lib, std.sys.SystemEnv } {
+        let a = tab_app(4, 1000)?
+        a.tabs[0].name = "first"
+        a.on_move(20, 12, 0)
+        a.on_down(0, 10)
+        a.on_move(22, 13, 20)
+        assert a.tab_drag is .Some(d) && !d.moving
+        a.on_move(a.tab_areas[3].x + 20, 13, 30)
+        assert a.active == 3 && a.focus_id() == 1 && a.tabs[3].name == "first"
+        assert a.tabs[0].focus == 2 && a.tabs[1].focus == 3 && a.tabs[2].focus == 4
+        a.on_up(0)
+        assert a.tab_drag is .None && a.last_click is .None
+        a.on_move(20, 12, 40)
+        a.on_down(2, 50)
+        a.on_up(2)
+        assert a.tabs.len() == 3 && a.active == 2 && a.focus_id() == 1 && a.find_pane(2) is .None
+        finish_tabs(move a)
+    }
+}
+
+test "tab UI overflow arrows, wheel, close regions and resize keep focus visible" {
+    provide { Win, ghostty.Lib, std.sys.SystemEnv } {
+        let a = tab_app(8, 360)?
+        assert a.tab_areas.len() == 1 && a.tab_areas[0].w >= 100 && a.first_tab == 0
+        assert a.tab_controls().has(a.tab_forward.x, 10) && a.tab_controls().has(a.plus.x, 10)
+        a.on_move(a.tab_forward.x + 5, 12, 10)
+        a.on_down(0, 20)
+        a.on_up(0)
+        assert a.active == 1 && a.first_tab == 1
+        a.on_wheel(-100.0, ui.engine.WHEEL_NOTCH)
+        assert a.active == 2 && a.first_tab == 2
+        a.on_move(a.tab_areas[0].x + 12, 12, 30)
+        assert a.hover == Hover.Tab { i: 2 }
+        a.on_down(0, 40)
+        a.on_move(a.tab_forward.x + 5, 12, 50)
+        a.on_up(0)
+        assert a.active == 3 && a.focus_id() == 3
+        a.go_tab(7)
+        a.on_move(a.close_box(7).x + 5, 12, 60)
+        assert a.hover == Hover.TabClose { i: 7 }
+        a.on_down(0, 70)
+        a.on_up(0)
+        assert a.tabs.len() == 7 && a.active == 6 && a.first_tab == 6
+        a.w = 1300
+        a.relayout()
+        assert a.tab_areas.len() == 7 && a.first_tab == 0 && a.tab_forward.w == 0
+        finish_tabs(move a)
+    }
+}
+
+test "tab UI hidden bar gives space back and divider double click equalizes" {
+    provide { Win, ghostty.Lib, std.sys.SystemEnv } {
+        let a = tab_app(2, 801)?
+        a.conf.hide_single_tab = true
+        a.m.scale = 2.0
+        a.relayout()
+        assert a.bar_height() == 68 && a.placed[0].area.y == 68
+        a.close_tab(1)
+        assert a.bar_height() == 0 && a.placed[0].area.h == a.h
+        assert a.tab_areas.len() == 0 && a.tab_controls().w == 0 && a.update_btn.w == 0
+        a.tabs[0].tree.split(1, 3, true)
+        a.tabs[0].tree.set_share(0, 0.25)
+        a.relayout()
+        let x = a.dividers[0].area.x
+        a.on_move(x, 12, 0)
+        a.on_down(0, 10)
+        a.on_up(0)
+        a.on_down(0, 100_000_000)
+        a.on_up(0)
+        assert a.placed[0].area.w == 400 && a.drag is .None
+        assert a.tabs[0].tree.remove(3)
+        finish_tabs(move a)
+    }
+}

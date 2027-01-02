@@ -30,6 +30,8 @@ priv fn run_child(command: str, sizes: Vec<(u16, u16)>, typed: Vec<(str, str)>) 
                 let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
                 sh.poll(250, mut into)
             }
+            // Some ConPTY builds keep the output pipe open until the console is closed.
+            if exited && n == 0 { break }
             if n == 0 && step < sizes.len() + typed.len() {
                 if step < sizes.len() {
                     let (cols, rows) = sizes[step]
@@ -86,6 +88,19 @@ test "runs a console program and reports its exit code" {
         let (text, code) = run_child("cmd.exe /c \"echo from-the-pty& exit 7\"", [], [])?
         assert text.contains("from-the-pty")
         assert code == 7
+    }
+}
+
+test "a shell closed while it is still starting does not stay behind" {
+    provide { Win, std.sys.SystemEnv } {
+        let io = Io.open()?
+        for _ in 0..8 {
+            let child = Child.spawn(io, 7, Launch { command: "cmd.exe /d /q /k", cols: 60, rows: 10 })?
+            child.end()
+            assert Win.wait_single(child.process, 3000) == 0
+            child.close()
+        }
+        io.close()
     }
 }
 
@@ -162,6 +177,10 @@ test "the built-in font loads in all four styles and fits the grid" {
         let home = if is_dir("vampy\\assets") { "vampy\\assets" } else { "assets" }
         let fonts = load_fonts(mut sh, "", home)
         assert fonts.found
+        assert fonts.bundled && fonts.faces == [16, 16, 16, 16]
+        fonts.faces = bind_bundled(mut sh, home, 4, fonts.faces)
+        assert fonts.faces == [16, 16, 18, 16]
+        fonts.faces = bind_bundled(mut sh, home, 10, fonts.faces)
         assert fonts.faces == [16, 17, 18, 19]
         // OpenMono is exactly 0.6 em wide. The fonts that stand in for it are not.
         for f in fonts.faces { assert (sh.measure_text("MMMMMMMMMM", 50.0, f, "") - 300.0).abs() < 0.5 }
@@ -183,6 +202,11 @@ test "a locked config file keeps the current settings, and unchanged text is not
         assert a.conf_rev == rev
         assert a.load_config(true) == .Changed
 
+        a.refit = false
+        a.reload_fonts = false
+        std.sys.write_text(path, "font-size = 20\naudible-bell = false\n")?
+        assert a.load_config(false) == .Changed
+        assert !a.conf.audible_bell && !a.refit && !a.reload_fonts
         // Opened without sharing, as a virus scanner does.
         let wide = std.sys.utf8_to_utf16_nul(path)
         let held = Win.create_file(wide.view_of(), 0x8000_0000, 0, .None, 3, 0, 0)

@@ -1,0 +1,16 @@
+namespace vampy
+
+test "programming ligatures only join when enabled" {
+    let plain = default_config()
+    let joined = parse_config("font-ligatures = true\n")
+    assert ascii_piece("let x => y", 40, plain.font_ligatures) == 7
+    assert ascii_piece("let x => y", 40, joined.font_ligatures) == 10
+    assert ascii_piece("let x => y", 7, true) == 6
+    assert ascii_piece("!==", 4, false) == 1
+    assert ascii_piece("==", 4, false) == 1
+    assert ascii_piece("= foo(bar) + 7", 40, false) == 14
+    assert ascii_piece("x_y a.b", 4, false) == 4
+    assert ascii_piece(":", 4, false) == 1
+    assert ascii_piece("--------+", 4, true) == 8
+    assert ascii_piece("--------+", 4, false) == 1
+}

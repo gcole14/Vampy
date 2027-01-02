@@ -59,6 +59,10 @@ fn win_error(what: str) -> std.sys.IoError needs { Win } {
 
 /// The worker loop. Run it on its own thread until `Io.shut_down`.
 fn io_forward(port: u64, base: u64, host: u64, quit_ev: u64) needs { Win } {
+    io_dispatch(port, base) { kind, mods, a, b => forward(quit_ev, host, kind, mods, a, b) }
+}
+
+priv fn io_dispatch(port: u64, base: u64, send: |u32, u32, i64, i64| -> bool) needs { Win } {
     loop {
         let bytes: u32 = 0
         let key: u64 = 0
@@ -67,9 +71,9 @@ fn io_forward(port: u64, base: u64, host: u64, quit_ev: u64) needs { Win } {
         let err: u32 = if ok != 0 { 0 } else { Win.last_error() }
         if key == KEY_QUIT { return }
         let sent = if key >= KEY_JOB {
-            forward(quit_ev, host, EV_JOB, bytes, (key - KEY_JOB).to_i64(), at.to_i64())
+            send(EV_JOB, bytes, (key - KEY_JOB).to_i64(), at.to_i64())
         } else if at >= base {
-            forward(quit_ev, host, EV_IO, err, ((at - base) / BLOCK).to_i64(), bytes.to_i64())
+            send(EV_IO, err, ((at - base) / BLOCK).to_i64(), bytes.to_i64())
         } else { true }
         if !sent { return }
     }
@@ -118,8 +122,15 @@ fn Io.op(io: Io, block: u32) -> Op {
     if block.to_u64() < io.ops.len() { io.ops[block.to_u64()] } else { .Free }
 }
 
-fn Io.release(mut io: Io, block: u32) {
+fn Io.release(mut io: Io, block: u32) needs { Win } {
     io.ops[block.to_u64()] = .Free
+    // Avoid retaining the peak number of buffers after many sessions have closed.
+    if io.free.len() >= 8 && block.to_u64() + 1 == io.ops.len() {
+        if Win.virtual_free(win_ptr(io.at(block)), BLOCK, 0x4000) != 0 {
+            io.ops.truncate(block.to_u64())
+            return
+        }
+    }
     io.free.push(block)
 }
 

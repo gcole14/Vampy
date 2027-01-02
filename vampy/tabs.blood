@@ -1,0 +1,190 @@
+/// Layout and gestures for the title bar. All coordinates are device pixels.
+namespace vampy
+
+fn App.bar_height(a: App) -> i32 {
+    // Keep the install button reachable when an update is offered.
+    if a.conf.hide_single_tab && a.tabs.len() <= 1 && !(a.update is .Available { .. } || a.update is .Downloading { .. }) { 0 }
+    else { a.px(BAR) }
+}
+
+/// One contiguous client region for the host, independent of the tab count.
+fn App.tab_controls(a: App) -> Area {
+    if a.plus.w == 0 { return Area {} }
+    let x = a.px(8.0)
+    Area { x, w: a.plus.x + a.plus.w - x, h: a.plus.h }
+}
+
+fn App.layout_bar(mut a: App) {
+    a.tab_areas.clear()
+    a.tab_back = Area {}
+    a.tab_forward = Area {}
+    a.plus = Area {}
+    a.update_btn = Area {}
+    a.hover = .None
+    if a.overlay is .Rename { pane, .. } && pane != a.focus_id() {
+        a.overlay = .None
+        a.want_paste = false
+    }
+    if a.tab_drag is .Some(d) && d.pane != a.focus_id() { a.cancel_tab_gesture() }
+    let bar = a.bar_height()
+    if bar == 0 || a.active >= a.tabs.len() {
+        a.first_tab = 0
+        a.cancel_tab_gesture()
+        return
+    }
+    let left = a.px(8.0)
+    let plus = a.px(36.0)
+    let end = a.w - a.px(CAPTION) - a.px(24.0)
+    let btn_text = match a.update {
+        .Available { info } => "UPDATE ${info.version}",
+        .Downloading { .. } => "UPDATING…",
+        _ => "",
+    }
+    let min_tab = a.px(104.0)
+    let arrow = a.px(24.0)
+    if btn_text.len() > 0 {
+        let bw = (scalar_count(btn_text).to_f32() * a.m.label_adv * a.m.scale).to_i32() + a.px(20.0)
+        let bh = std.num.max<i32>(bar - a.px(12.0), a.px(18.0))
+        let bx = a.w - a.px(CAPTION) - bw - a.px(8.0)
+        let reserve = if a.tabs.len() > 1 { 2 * arrow } else { 0 }
+        if bx - a.px(12.0) >= left + plus + min_tab + reserve {
+            a.update_btn = Area { x: bx, y: (bar - bh) / 2, w: bw, h: bh }
+            end = bx - a.px(12.0)
+        }
+    }
+    let room = std.num.max<i32>(end - left - plus, 0)
+    let overflow = a.tabs.len() > 1 && room / a.tabs.len().to_i32() < min_tab
+    let x = left
+    if overflow {
+        a.tab_back = Area { x, w: arrow, h: bar }
+        x += arrow
+        room = std.num.max<i32>(room - 2 * arrow, 0)
+    }
+    let count = std.num.min<u64>(a.tabs.len(), std.num.max<i32>(1, room / min_tab).to_u64())
+    // Slide only far enough to reveal the active tab. Keep the others stationary on clicks.
+    let low = if a.active >= count { a.active + 1 - count } else { 0 }
+    a.first_tab = std.num.clamp<u64>(a.first_tab, low, std.num.min<u64>(a.active, a.tabs.len() - count))
+    let each = std.num.min<i32>(a.px(TAB_MAX), room / count.to_i32())
+    for _ in 0..count {
+        a.tab_areas.push(Area { x, w: each, h: bar })
+        x += each
+    }
+    if overflow {
+        a.tab_forward = Area { x, w: arrow, h: bar }
+        x += arrow
+    }
+    a.plus = Area { x, w: plus, h: bar }
+    a.hover = a.bar_hit()
+}
+
+/// Moving the active tab leaves focus and every terminal grid unchanged.
+fn App.move_tab(mut a: App, to: u64) {
+    if to >= a.tabs.len() || a.active == to { return }
+    while a.active != to {
+        let next = if a.active < to { a.active + 1 } else { a.active - 1 }
+        a.tabs.swap(a.active, next)
+        a.active = next
+    }
+    a.layout_bar()
+    a.bar_rev += 1
+    a.dirty = true
+}
+
+@derive(Copy)
+struct BarClick { pane: u32, divider: Option<u32>, x: i32, y: i32, time: u64 }
+
+fn App.double_click(mut a: App, prior: Option<BarClick>, divider: Option<u32>, time: u64) -> bool {
+    let pane = a.focus_id()
+    if prior is .Some(p) && p.pane == pane && p.divider == divider && time >= p.time && time - p.time <= 500_000_000
+        && (a.x - p.x).abs() <= a.px(4.0) && (a.y - p.y).abs() <= a.px(4.0) { return true }
+    a.last_click = .Some(BarClick { pane, divider, x: a.x, y: a.y, time })
+    false
+}
+
+@derive(Copy)
+struct TabDrag { pane: u32, start: i32, moving: bool = false, edge_ns: u64 = 0 }
+
+fn App.cancel_tab_gesture(mut a: App) {
+    a.last_click = .None
+    a.tab_drag = .None
+}
+
+fn App.drag_tab(mut a: App, press: TabDrag, time: u64) {
+    let d = press
+    if d.pane != a.focus_id() || a.tab_areas.len() == 0 { a.cancel_tab_gesture(); return }
+    if !d.moving {
+        if (a.x - d.start).abs() < a.px(5.0) { return }
+        a.last_click = .None
+        a.dirty = true
+        d.moving = true
+    }
+    // Dragging through an arrow scrolls by one slot. Limit repeated steps on high-rate mice.
+    let last = a.first_tab + a.tab_areas.len() - 1
+    let to = a.active
+    if a.tab_back.has(a.x, a.y) && a.first_tab > 0 && time >= d.edge_ns {
+        to = a.first_tab - 1
+        d.edge_ns = time + 180_000_000
+    } else if a.tab_forward.has(a.x, a.y) && last + 1 < a.tabs.len() && time >= d.edge_ns {
+        to = last + 1
+        d.edge_ns = time + 180_000_000
+    } else {
+        for slot in 0..a.tab_areas.len() {
+            let t = a.tab_areas[slot]
+            if a.x >= t.x && a.x < t.x + t.w { to = a.first_tab + slot; break }
+        }
+    }
+    a.tab_drag = .Some(d)
+    a.move_tab(to)
+}
+
+fn App.tab_label(a: App, i: u64) -> str {
+    if a.tabs[i].name.len() > 0 { return a.tabs[i].name.clone() }
+    if a.find_pane(a.tabs[i].focus) is .Some(at) { shell_label(a, at) } else { "" }
+}
+
+fn App.rename_tab(mut a: App) {
+    if a.active >= a.tabs.len() { return }
+    let name = clean_label(a.tab_label(a.active))
+    a.cancel_tab_gesture()
+    a.overlay = .Rename { pane: a.focus_id(), edit: TabName { text: name, selected: true } }
+    a.dirty = true
+    a.cursor_stale = true
+}
+
+/// The caret is a byte offset. Move and delete by grapheme, including joined emoji.
+struct TabName { text: str = "", caret: u64 = 0, selected: bool = false }
+
+fn TabName.insert(e: TabName, s: str) -> TabName {
+    let add = clean_label(s)
+    if add.len() == 0 { return e.clone() }
+    if e.selected { return TabName { caret: add.len(), text: add } }
+    let count = scalar_count(e.text)
+    if count >= 256 { return e.clone() }
+    if count + scalar_count(add) > 256 {
+        let cps = scalars(add)
+        cps.truncate(256 - count)
+        add = from_scalars(cps)
+    }
+    TabName { text: "${e.text[..e.caret]}${add}${e.text[e.caret..]}", caret: e.caret + add.len() }
+}
+
+fn TabName.key(e: TabName, code: u32, mods: u16) -> TabName {
+    let ctrl = (mods & ghostty.MOD_CTRL) != 0
+    let at = e.caret
+    match code {
+        'a' => { if ctrl { return TabName { text: e.text.clone(), selected: true } } }
+        32 => { if !ctrl { return e.insert(" ") } }
+        0xF729 => { at = 0 }
+        0xF72B => { at = e.text.len() }
+        0xF702 => { at = if e.selected || at == 0 || ctrl { 0 } else { std.text.prev_grapheme(e.text, at) } }
+        0xF703 => { at = if e.selected || at == e.text.len() || ctrl { e.text.len() } else { std.text.next_grapheme(e.text, at) } }
+        127 | 0xF728 => {
+            if e.selected || ctrl { return TabName {} }
+            let end = if code == 0xF728 && at < e.text.len() { std.text.next_grapheme(e.text, at) } else { at }
+            if code == 127 && at > 0 { at = std.text.prev_grapheme(e.text, at) }
+            return TabName { text: "${e.text[..at]}${e.text[end..]}", caret: at }
+        }
+        _ => { return e.clone() }
+    }
+    TabName { text: e.text.clone(), caret: at }
+}

@@ -1,0 +1,105 @@
+/// Per-window state for the Windows modal loop, file drops and UI Automation.
+namespace vampy
+
+priv const EV_COMPLETIONS: u32 = 0x4110
+priv const EV_DROP: u32 = 0x4111
+
+@derive(Copy)
+@repr(C, nopad)
+priv struct WindowTick { priv tag: u8 }
+
+/// Only queue() runs on the worker. All HWND operations and callbacks stay on
+/// the owner thread. The native handle stays valid until after the worker joins.
+shareable extern service WindowApi {
+    priv fn open(hwnd: Option<WinPtr>, host: u64, drop_event: u32) -> u64 = "vampy_window_open"
+    priv fn restore(window: u64, size: i32, position: i32) -> u64 = "vampy_window_restore"
+    priv fn place(window: u64) = "vampy_window_place"
+    priv fn start(window: u64, id: u64, tick: std.ffi.CFn<WindowTick>) = "vampy_window_start"
+    priv fn save(window: u64, size: i32, position: i32) = "vampy_window_save"
+    priv fn close(window: u64) = "vampy_window_close"
+    priv fn queue(window: u64, kind: u32, mods: u32, a: i32, b: i32) -> i32 = "vampy_window_queue"
+    priv fn drain(window: u64, mut events: [ui.engine.HostEvent], acknowledge: i32) -> u64 = "vampy_window_drain"
+    @c_symbol("vampy_window_tick")
+    priv fn tick_cb() -> std.ffi.CFn<WindowTick>
+    priv fn drop_handle(window: u64) -> u64 = "vampy_window_drop"
+    priv fn query_file(drop: u64, index: u32, @ptr mut buf: [u16], len: u32) -> u32 = "DragQueryFileW"
+    priv fn finish(drop: u64) = "DragFinish"
+    priv fn image_name(process: u64, flags: u32, @ptr mut buf: [u16], mut len: u32) -> i32 = "QueryFullProcessImageNameW"
+}
+
+struct NativeWindow {
+    handle: u64 = 0
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    viewport: ViewportStamp = ViewportStamp {}
+}
+
+priv fn flag32(on: bool) -> i32 { if on { 1 } else { 0 } }
+
+fn Live.open_window_hook(mut l: Live) -> Option<(f32, f32)> needs { Win, WindowApi, ui.WindowHost } {
+    if l.offscreen { return .None }
+    let host = l.sh.host_handle()
+    l.native.handle = WindowApi.open(Win.hwnd_for_host(host), host, EV_DROP)
+    let c = l.app.conf
+    let size = WindowApi.restore(l.native.handle, flag32(c.remember_window_size), flag32(c.remember_window_position))
+    if size == 0 { .None } else { .Some(((size & 0xFFFF_FFFF).to_f32(), (size >> 32).to_f32())) }
+}
+
+fn Live.save_window(l: Live) needs { WindowApi } {
+    if l.native.handle == 0 { return }
+    let c = l.app.conf
+    WindowApi.save(l.native.handle, flag32(c.remember_window_size), flag32(c.remember_window_position))
+}
+
+fn window_forward(window: u64, port: u64, base: u64, host: u64, quit_ev: u64) needs { Win, WindowApi } {
+    if window == 0 { io_forward(port, base, host, quit_ev); return }
+    io_dispatch(port, base) { kind, mods, a, b =>
+        queue_completion(window, host, quit_ev, kind, mods, a.to_i32(), b.to_i32())
+    }
+}
+
+priv fn queue_completion(window: u64, host: u64, quit_ev: u64, kind: u32, mods: u32, a: i32, b: i32) -> bool needs { Win, WindowApi } {
+    loop {
+        let status = WindowApi.queue(window, kind, mods, a, b)
+        if status == 2 { return forward(quit_ev, host, EV_COMPLETIONS, 0, 0, 0) }
+        if status == 1 { return true }
+        if Win.wait_single(quit_ev, 1) == 0 { return false }
+    }
+}
+
+priv fn Live.drain_window(mut l: Live, acknowledge: bool, mut scratch: std.bytes.Bytes) needs { WindowApi, Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let batch: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64]
+    let n = WindowApi.drain(l.native.handle, mut batch[..], flag32(acknowledge))
+    for i in 0..n { l.on_event(batch[i], mut scratch) }
+}
+
+fn Live.window_event(mut l: Live, e: ui.engine.HostEvent, mut scratch: std.bytes.Bytes) -> bool needs { WindowApi, Win, ui.WindowHost, ghostty.Lib, std.sys.Env, std.sys.Process, std.sys.Fs } {
+    if l.native.handle == 0 { return false }
+    if e.kind == EV_COMPLETIONS { l.drain_window(true, mut scratch); return true }
+    if e.kind == EV_DROP { l.accept_drop(); return true }
+    false
+}
+
+/// Windows runs its own pump even when the border stops moving. Only drain
+/// completions here, never recursively pump the host or process keyboard input.
+/// A synchronous message during resize/present can find the box already taken.
+@c_fn("vampy_window_tick")
+pub fn window_tick(id: u64) {
+    provide { WindowApi, Win, ui.WindowHost, ghostty.Lib, std.sys.SystemEnv, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let .Some(l) = std.hot.try_box_take<Live>(id) else { return }
+        l.app.now = std.sys.Clock.now()
+        let scratch = move l.native.scratch
+        l.native.scratch = std.bytes.Bytes.new()
+        l.drain_window(false, mut scratch)
+        l.native.scratch = move scratch
+        l.app.tell_sizes()
+        // Honor synchronized updates and partial redraws even after output stops.
+        for p in l.app.placed {
+            if l.app.find_pane(p.pane) is .Some(i) {
+                let wake = l.app.panes[i].wake_ns(l.app.now)
+                if wake != 0 && wake <= l.app.now { l.app.dirty = true }
+            }
+        }
+        if l.app.dirty || l.app.chrome_stale || l.sh.has_pending_submit() { l.frame() }
+        std.hot.box_put<Live>(id, move l)
+    }
+}

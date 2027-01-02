@@ -151,6 +151,11 @@ fn Child.exit_code(c: Child) -> u32 needs { Win } {
     code
 }
 
+/// Ends the shell itself, and nothing it started.
+fn Child.end(c: Child) needs { Win } {
+    if Win.wait_single(c.process, 0) != 0 { let _ = Win.terminate_process(win_ptr(c.process), 1) }
+}
+
 /// Ends the session. Attached console programs get CTRL_CLOSE_EVENT. Our pipe ends close first so
 /// that the console host can never block writing output nobody will read.
 fn Child.close(move c: Child) needs { Win } {

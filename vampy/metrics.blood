@@ -47,6 +47,7 @@ struct Fonts {
     faces: [u8; 4]
     /// False if the configured family is not installed and another one stands in for it.
     found: bool
+    bundled: bool = false
 }
 
 /// Loads the configured family, or OpenMono from the `fonts` folder beside the program. Cascadia
@@ -56,10 +57,7 @@ fn load_fonts(mut sh: ui.Window, family: str, home: str) -> Fonts needs { ui.Win
     let found = family.len() == 0 || std.text.lower(family).starts_with("openmono")
     let own = "${home}\\fonts\\OpenMonoNerd"
     if sh.font(FACE, "${own}-Regular.ttf", 0) {
-        let bold = sh.font(FACE + 1, "${own}-Bold.ttf", 3)
-        let italic = sh.font(FACE + 2, "${own}-Italic.ttf", 0)
-        let both = sh.font(FACE + 3, "${own}-BoldItalic.ttf", 3)
-        return Fonts { faces: pick(bold, italic, both), found }
+        return Fonts { faces: [FACE; 4], found, bundled: true }
     }
     for f in ["Cascadia Mono", "Consolas"] {
         if sh.font(FACE, f, 0) { return Fonts { faces: styles(mut sh, f), found } }
@@ -157,4 +155,31 @@ fn measure(sh: ui.Window, conf: Config, zoom: f32, scale: f32, faces: [u8; 4]) -
         curly: build_curly(cell_w, thick, scale)
         art: empty_glyphs()
     }
+}
+
+/// The bundled faces are separate files. Only bind styles that have actually appeared.
+fn Live.ensure_styles(mut l: Live) needs { ui.WindowHost } {
+    if l.styles_loaded == 15 { return }
+    let want = l.app.styles_needed | (if l.app.overlay is .None && l.app.finder is .None && l.app.toast is .None { 0u8 } else { 2u8 })
+    let add = want & (15 ^ l.styles_loaded)
+    if add == 0 { return }
+    l.app.m.faces = bind_bundled(mut l.sh, l.home, add, l.app.m.faces)
+    l.styles_loaded |= add
+    let m = measure(l.sh, l.app.conf, l.app.zoom, l.app.m.scale, l.app.m.faces)
+    l.app.m.drift = m.drift
+    l.app.m.chunk = m.chunk
+    l.app.m.rev += 1
+}
+
+fn bind_bundled(mut sh: ui.Window, home: str, add: u8, current: [u8; 4]) -> [u8; 4] needs { ui.WindowHost } {
+    let faces = current
+    let own = "${home}\\fonts\\OpenMonoNerd"
+    let names = ["Regular", "Bold", "Italic", "BoldItalic"]
+    for i in 1..4 {
+        if (add & (1u8 << i.to_u8())) == 0 { continue }
+        let face = FACE + i.to_u8()
+        if sh.font(face, "${own}-${names[i]}.ttf", if i == 2 { 0 } else { 3 }) { faces[i] = face }
+    }
+    if faces[3] != FACE + 3 { faces[3] = faces[1] }
+    faces
 }

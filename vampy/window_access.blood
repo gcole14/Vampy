@@ -1,0 +1,57 @@
+namespace vampy
+
+@derive(Copy, Eq)
+struct ViewportStamp {
+    pane: u32 = 0
+    rev: u64 = 0
+    grid: Area = Area {}
+    scale: f32 = 0.0
+    focused: bool = false
+    password: bool = false
+}
+
+/// Row text is packed by paint run. Restore the gaps between runs and keep
+/// combining marks and wide glyphs intact. Never consult scrollback or hidden
+/// cells, which the renderer already excluded.
+fn viewport_text(screen: ghostty.Screen) -> str {
+    let text = ""
+    for row in screen.rows {
+        let col: u32 = 0
+        for run in row.runs {
+            while col < run.col.to_u32() { text.push_byte(' '); col += 1 }
+            text.push(row.text[run.from.to_u64()..run.to.to_u64()])
+            col = run.col.to_u32() + run.cols.to_u32()
+        }
+        text.push("\r\n")
+    }
+    text
+}
+
+/// A stable read-only Edit node gives Windows UI Automation clients a
+/// ValuePattern with the focused pane's visible text and its actual bounds.
+fn Live.sync_viewport(mut l: Live) needs { ui.WindowHost } {
+    if l.offscreen { return }
+    let .Some(i) = l.app.focus_index() else { return }
+    let p = l.app.panes[i]
+    let g = p.grid
+    let password = p.screen.cursor is .Some(c) && c.password
+    let stamp = ViewportStamp { pane: p.id, rev: p.screen.grid_rev, grid: g, scale: l.app.m.scale, focused: l.app.focused, password }
+    if stamp == l.native.viewport { return }
+    let label = "Terminal"
+    let value = if password { "" } else { viewport_text(p.screen) }
+    let text = std.bytes.of_str("${label}${value}")
+    let k = 1.0 / stamp.scale
+    let node = ui.engine.A11yNode {
+        id: 0x56414D5059, parent: 0, role: ui.engine.Role.TextField.raw(), flags: 32,
+        x: g.x.to_f32() * k, y: g.y.to_f32() * k, w: g.w.to_f32() * k, h: g.h.to_f32() * k,
+        label_at: 0, label_len: label.len().to_u32(), value_at: label.len().to_u32(), value_len: value.len().to_u32(),
+        pos_in_set: 0, set_size: 0, reserved: 0, pad: 0
+    }
+    let nodes: [ui.engine.A11yNode; 1] = [node]
+    let removed: Vec<u64> = []
+    let focus: u64 = if stamp.focused { node.id } else { 0 }
+    let changed: u64 = if stamp.focused != l.native.viewport.focused || stamp.pane != l.native.viewport.pane { 1 } else { 0 }
+    if ui.WindowHost.a11y_update(l.sh.host_handle(), nodes[..], removed.view_of(), text.view_of(), focus, changed) == 1 {
+        l.native.viewport = stamp
+    }
+}

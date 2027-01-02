@@ -23,44 +23,92 @@ fn default_shell() -> str needs { Win, std.sys.Env } {
 }
 
 fn program_stem(command: str) -> str {
-    let p = std.text.lower(first_word(command))
+    let p = std.text.lower(std.text.replace(first_word(std.text.replace(command, "\t", " ")), "/", "\\"))
     let cut = p.rfind("\\") ?? 0
     let name = if cut > 0 { p[cut + 1..].clone() } else { p }
     if name.ends_with(".exe") { name[..name.len() - 4].clone() } else { name }
 }
 
-/// Adds the hook for a known shell. A command that already says what to run is left alone.
-fn with_integration(command: str) -> str {
+/// Recognize only interactive launches. Unknown switches, scripts, stdin and unmatched
+/// quotes must never acquire a trailing -Command or turn a batch job into a live shell.
+priv fn interactive_options(command: str, cmd: bool) -> Option<bool> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quoted = false
+    let started = false
+    for c: u32 in command.chars() {
+        if c == '"' {
+            quoted = !quoted
+            started = true
+        } else if !quoted && (c == ' ' || c == '\t') {
+            if started { words.push(word.into_str_lossy()); word = std.bytes.Bytes.new(); started = false }
+        } else {
+            word.push_scalar(c)
+            started = true
+        }
+    }
+    if quoted { return .None }
+    if started { words.push(word.into_str_lossy()) }
+    let no_exit = false
+    let i: u64 = 1
+    while i < words.len() {
+        let flag = std.text.lower(words[i])
+        i += 1
+        if cmd {
+            match flag {
+                "/d" | "/q" | "/a" | "/u" | "/s" | "/e:on" | "/e:off" | "/v:on" | "/v:off" | "/k" => {}
+                _ => { return .None }
+            }
+            continue
+        }
+        match flag {
+            "-nologo" | "-nol" | "-noprofile" | "-nop" | "-noprofileloadtime" | "-sta" | "-mta" | "-interactive" | "-login" | "-l" => {}
+            "-noexit" | "-noe" => { no_exit = true }
+            "-executionpolicy" | "-ep" | "-ex" | "-workingdirectory" | "-wd" | "-windowstyle" => {
+                if i >= words.len() || words[i].starts_with("-") || words[i].len() == 0 { return .None }
+                i += 1
+            }
+            _ => { return .None }
+        }
+    }
+    .Some(no_exit)
+}
+
+fn with_integration(command: str, tab_suggestions: bool = true) -> str {
     let stem = program_stem(command)
     if stem != "pwsh" && stem != "powershell" { return command.clone() }
-    let lower = std.text.lower(command)
-    for flag in [" -c", " -f", " -e", " /c", " -noni"] { if lower.contains(flag) { return command.clone() } }
-    "${command} -NoExit -Command \"${POWERSHELL_HOOK}; ${TAB_HOOK}\""
+    let .Some(no_exit) = interactive_options(command, false) else { return command.clone() }
+    let stay = if no_exit { "" } else { " -NoExit" }
+    let tab = if tab_suggestions { "; ${TAB_HOOK}" } else { "" }
+    "${command}${stay} -Command \"${POWERSHELL_HOOK}${tab}\""
 }
 
 /// The environment for a new shell: ours, plus what programs look for in a terminal.
 fn shell_env(command: str, integrate: bool) -> Vec<(str, str)> needs { std.sys.Env } {
     let out: Vec<(str, str)> = []
+    let hook_cmd = integrate && program_stem(command) == "cmd" && interactive_options(command, true) is .Some(_)
     let prompt = "$$P$$G"
     for e in std.sys.Env.vars_bytes() {
         let key = std.text.from_utf8_lossy(e.key.view_of())
         // Set when Vampy was started from Windows Terminal; children would think they run in it.
-        if key == "WT_SESSION" || key == "WT_PROFILE_ID" { continue }
+        let name = std.text.lower(key)
+        if name == "wt_session" || name == "wt_profile_id" || name == "term" || name == "colorterm"
+            || name == "term_program" || name == "term_program_version" { continue }
         let value = std.text.from_utf8_lossy(e.value.view_of())
-        if std.text.lower(key) == "prompt" { prompt = value.clone() }
+        if hook_cmd && name == "prompt" { prompt = value.clone(); continue }
         out.push((key, value))
     }
     out.push(("TERM", "xterm-256color"))
     out.push(("COLORTERM", "truecolor"))
     out.push(("TERM_PROGRAM", "vampy"))
     out.push(("TERM_PROGRAM_VERSION", VERSION))
-    if integrate && program_stem(command) == "cmd" && !prompt.contains("]133;") {
-        out.push(("PROMPT", "$$e]133;A$$e\\$$e]9;9;$$P$$e\\${prompt}$$e]133;B$$e\\"))
+    if hook_cmd {
+        out.push(("PROMPT", if prompt.contains("]133;") { prompt } else { "$$e]133;A$$e\\$$e]9;9;$$P$$e\\${prompt}$$e]133;B$$e\\" }))
     }
     out
 }
 
-const VERSION: str = "0.0.5"
+const VERSION: str = "0.1.0"
 
 priv fn hex_digit(b: u8) -> Option<u8> {
     if b >= '0' && b <= '9' { .Some(b - '0') }

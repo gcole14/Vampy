@@ -1,0 +1,78 @@
+namespace vampy
+
+test "compat compiler diagnostic links include spaces and stop at punctuation" {
+    let s = scalars("error: C:\\My Project\\a b.blood:123:7: bad value")
+    for at in 7..35 {
+        assert source_at(s, at) is .Some(r) && r.path == "C:\\My Project\\a b.blood" && r.line == 123 && r.column == 7 && r.start == 7 && r.end == 36
+    }
+    assert source_at(s, 6) is .None
+    assert source_at(s, 36) is .None
+    assert source_at(scalars("  --> src/lib test.rs:4:11"), 15) is .Some(r) && r.path == "src/lib test.rs"
+    assert source_at(scalars("at fn (src/app.ts:4:11)"), 12) is .Some(r) && r.path == "src/app.ts"
+    assert source_at(scalars("\"C:/my dir/a.c\":1:2"), 3) is .Some(r) && r.path == "C:/my dir/a.c"
+    for text in ["a.c:0:1", "a.c:2:0", "a.c:2:3foo", "a.c:1:4294967296", "a.c:1", "x.exe:1:2", "x.cmd:3:1", "\\\\server\\x.c:1:2"] {
+        assert source_at(scalars(text), 0) is .None
+    }
+}
+
+test "compat compiler links use pane cwd and refuse devices, streams and non-source files" {
+    let cwd = "C:\\project\\src"
+    assert source_path("../lib/a b.rs", cwd) is .Some(p) && p == "C:\\project\\lib\\a b.rs"
+    assert source_path("D:/文件/f&g.cpp", cwd) is .Some(p) && p == "D:\\文件\\f&g.cpp"
+    for path in ["a.c:evil.txt", "http://host/file.c", "C:relative.c", "\\\\host\\share\\src.c", "//?/C:/foo.txt", "a\"b.c", "a\x00.c", "go.lnk", "a.exe"] {
+        assert source_path(path, cwd) is .None
+    }
+    assert source_path("src/main.rs", "") is .None
+}
+
+test "compat wrapped compiler links keep wide and combining characters and cell offsets" {
+    provide { ghostty.Lib } {
+        let term = ghostty.Terminal.open(ghostty.Options { cols: 20, rows: 3 }, default_config().colors)?
+        term.write(std.bytes.of_str("--> src/界/é test.blood:3:10: error").view_of())
+        let screen = ghostty.Screen.new()
+        assert term.sync(mut screen)
+        assert terminal_link_at(screen, 0, 9) is .Some(u) && u.0 == "src/界/é test.blood:3:10" && u.1 == 4 && u.2 == 28
+        assert terminal_link_at(screen, 1, 7) is .Some(u) && u.0 == "src/界/é test.blood:3:10"
+        assert terminal_link_at(screen, 1, 8) is .None
+        term.close()
+    }
+}
+
+test "compat interactive shell hooks preserve commands and respect Tab preference" {
+    let plain = with_integration("pwsh -NoLogo", false)
+    assert plain.contains("]133;A") && !plain.contains("Set-PSReadLineKeyHandler")
+    assert with_integration("pwsh -NoLogo", true).contains("AcceptSuggestionOrComplete")
+    let flags = "\"C:/Program Files/PowerShell/7/pwsh.exe\" -NoExit -ExecutionPolicy RemoteSigned -WorkingDirectory \"C:\\a b\""
+    assert with_integration(flags).starts_with("${flags} -Command ")
+    for cmd in ["pwsh -c foo", "pwsh\t-EncodedCommand ABC", "pwsh /file a.ps1", "pwsh \"-Command\" x", "pwsh -NoProfile script.ps1", "pwsh -NonInteractive", "pwsh -", "pwsh -wd \"unterminated", "pwsh -NoProfile -CommandWithArgs x"] {
+        assert with_integration(cmd) == cmd
+    }
+    assert interactive_options("cmd.exe /d /q", true) is .Some(_)
+    assert interactive_options("cmd.exe /d /c echo hello", true) is .None
+}
+
+test "compat Windows host primary modifier and Unicode editing" {
+    assert host_mods(1) == ghostty.MOD_CTRL
+    assert host_mods(8) == ghostty.MOD_SUPER
+    assert host_mods(23) == (ghostty.MOD_CTRL | ghostty.MOD_SHIFT | ghostty.MOD_ALT)
+    assert drop_last("a👩‍💻") == "a"
+    assert drop_last("aé") == "a"
+    assert drop_last("") == ""
+    assert control_char('c', ghostty.MOD_CTRL) == 3
+    assert control_char(' ', ghostty.MOD_CTRL) == 0
+    assert control_char(0xff01, 0) == 0xff01
+}
+
+test "compat ConPTY receives committed Unicode in Win32 mode" {
+    provide { Win, ui.WindowHost, ghostty.Lib, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let term = ghostty.Terminal.open(ghostty.Options {}, default_config().colors)?
+        term.write(std.bytes.of_str("\x1b[?9001h").view_of())
+        let out = std.bytes.Bytes.new()
+        term.commit_text("界🙂", mut out)
+        term.close()
+        let command = "powershell.exe -NoProfile -Command \"Write-Host 'READY'; 1..3 | ForEach-Object { [int][Console]::ReadKey($$true).KeyChar }\""
+        let (shown, status) = run_child(command, [], [("READY", out.to_str()?)])?
+        assert status == 0
+        assert shown.contains("30028") && shown.contains("55357") && shown.contains("56898")
+    }
+}

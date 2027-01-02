@@ -1,0 +1,64 @@
+namespace vampy
+
+/// A drop is a single paste, with no trailing newline. Refuse the whole batch
+/// if any path would have to be truncated or could inject terminal input.
+priv fn quote_drop(path: str, shell: str) -> Option<str> {
+    if path.len() == 0 { return .None }
+    for cp: u32 in path.chars() {
+        if cp < 32 || cp >= 127 && cp < 160 || cp == 34 || cp >= 0x2028 && cp <= 0x202E ||
+            cp >= 0x2066 && cp <= 0x2069 { return .None }
+    }
+    if shell == "cmd" {
+        // Both percent and delayed expansion work inside cmd double quotes.
+        if path.contains("%") || path.contains("!") { return .None }
+        return .Some("\"${path}\"")
+    }
+    if shell == "pwsh" || shell == "powershell" {
+        // PowerShell treats smart quotation marks as syntax, too.
+        for cp: u32 in path.chars() { if cp >= 0x2018 && cp <= 0x201F { return .None } }
+        let literal = std.text.replace(path, "'", "''")
+        return .Some("'${literal}'")
+    }
+    let literal = std.text.replace(path, "'", "'\\''")
+    .Some("'${literal}'")
+}
+
+/// Use the actual root process, even if config was reloaded or a program
+/// changed the title. Never trust OSC title strings to select a quoting rule.
+priv fn drop_shell(process: u64) -> str needs { WindowApi } {
+    let buf: [u16; 4096] = [0; 4096]
+    let len: u32 = 4096
+    if WindowApi.image_name(process, 0, mut buf[..], mut len) == 0 || len > 4096 { return "" }
+    let path = std.sys.utf16_slice_to_utf8(buf[..len.to_u64()]) ?? ""
+    program_stem("\"${path}\"")
+}
+
+priv fn drop_text(drop: u64, shell: str) -> Option<str> needs { WindowApi } {
+    let scratch = std.buf.filled<u16>(32768, 0)
+    let count = WindowApi.query_file(drop, std.u32.MAX, mut std.buf.slice_mut<u16>(mut scratch, 0, 1), 0)
+    if count == 0 || count > 256 { return .None }
+    let out = ""
+    for i in 0..count.to_u64() {
+        let buf = std.buf.slice_mut<u16>(mut scratch, 0, 32768)
+        let n = WindowApi.query_file(drop, i.to_u32(), mut buf, 32768).to_u64()
+        if n == 0 || n >= 32767 { return .None }
+        let path = std.sys.utf16_slice_to_utf8(buf[..n]) ?? ""
+        let .Some(quoted) = quote_drop(path, shell) else { return .None }
+        if i > 0 { out.push_byte(' ') }
+        out.push(quoted)
+        if out.len() > BLOCK_CAP { return .None }
+    }
+    .Some(out)
+}
+
+fn Live.accept_drop(mut l: Live) needs { WindowApi, Win, ghostty.Lib } {
+    let drop = WindowApi.drop_handle(l.native.handle)
+    if drop == 0 { return }
+    defer WindowApi.finish(drop)
+    if !(l.app.overlay is .None) || l.app.finder is .Some(_) { return }
+    let .Some(i) = l.app.focus_index() else { return }
+    let .Some(child) = l.app.panes[i].child else { return }
+    let shell = drop_shell(child.process)
+    if shell.len() > 0 && drop_text(drop, shell) is .Some(text) { l.app.paste(text) }
+    else { l.app.say("could not safely paste the dropped paths") }
+}

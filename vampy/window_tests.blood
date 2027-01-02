@@ -1,0 +1,50 @@
+namespace vampy
+
+test "window drops quote for the shell and never submit terminal control characters" {
+    assert (quote_drop("C:\\a b\\O'Brien & $$(whoami)", "pwsh") ?? "") == "'C:\\a b\\O''Brien & $$(whoami)'"
+    assert (quote_drop("C:\\a b\\O'Brien", "bash") ?? "") == "'C:\\a b\\O'\\''Brien'"
+    assert (quote_drop("C:\\a b & c", "cmd") ?? "") == "\"C:\\a b & c\""
+    assert quote_drop("C:\\%TEMP%", "cmd") is .None
+    assert quote_drop("C:\\!var!", "cmd") is .None
+    assert quote_drop("C:\\a’b", "powershell") is .None
+    for path in ["", "x\rcommand", "x\ncommand", "x\x1b[201~", "x\t", "x\" & y"] {
+        for shell in ["cmd", "pwsh", "bash"] { assert quote_drop(path, shell) is .None }
+    }
+}
+
+test "window viewport restores spaces between styled runs and omits hidden text" {
+    provide { ghostty.Lib } {
+        let term = ghostty.Terminal.open(ghostty.Options { cols: 32, rows: 3 }, default_config().colors)?
+        term.write(std.bytes.of_str("  cat\x1b[31m  猫\x1b[0m\r\n\x1b[8mhidden\x1b[0m").view_of())
+        let screen = ghostty.Screen.new()
+        let _ = term.sync(mut screen)
+        let text = viewport_text(screen)
+        assert text.starts_with("  cat  猫\r\n")
+        assert !text.contains("hidden")
+        term.close()
+    }
+}
+
+test "window hook drains a modal batch without losing the outstanding host wake" {
+    provide { WindowApi, Win, ui.WindowHost } {
+        let sh = ui.Window.open(360.0, 160.0, "window test", ui.tokens.Theme.Dark,
+            ui.SurfaceMode.Standard { start_hidden: true, unified_toolbar: true, tabbed: true, min_w_pt: 360.0, min_h_pt: 160.0 })
+        let host = sh.host_handle()
+        let window = WindowApi.open(Win.hwnd_for_host(host), host, EV_DROP)
+        assert window != 0
+        assert WindowApi.restore(window, 0, 0) == 0
+        WindowApi.place(window)
+        let batch: [ui.engine.HostEvent; 64] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 64]
+        assert WindowApi.queue(window, EV_IO, 9, 1, 42) == 2
+        assert WindowApi.drain(window, mut batch[..], 0) == 1
+        assert batch[0].kind == EV_IO && batch[0].mods == 9 && batch[0].a == 1 && batch[0].b == 42
+        for i in 0..64 { assert WindowApi.queue(window, EV_IO, 0, i.to_i32(), 0) == 1 }
+        assert WindowApi.queue(window, EV_IO, 0, 64, 0) == 0
+        assert WindowApi.drain(window, mut batch[..], 1) == 64
+        for i in 0..64 { assert batch[i].a == i.to_i32() }
+        assert WindowApi.queue(window, EV_JOB, 0, 64, 0) == 2
+        WindowApi.save(window, 0, 0)
+        sh.close()
+        WindowApi.close(window)
+    }
+}

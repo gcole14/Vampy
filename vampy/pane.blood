@@ -29,6 +29,7 @@ struct Pane {
     painted: bool = false
     /// When the program hid the cursor, or 0 while it is shown.
     hidden_ns: u64 = 0
+    repaint_ns: u64 = REPAINT_NS
     started_ns: u64
     last_activity_ns: u64 = 0
     compress_token: u64 = 0
@@ -52,6 +53,7 @@ const REPAINT_NS: u64 = 12_000_000
 const CLEAR_NS: u64 = 34_000_000
 /// The cursor stays where it was for this long after being hidden, so that it does not flicker.
 const CURSOR_NS: u64 = 100_000_000
+priv const STARTING_NS: u64 = 2_000_000_000
 priv const DRAIN_NS: u64 = 80_000_000
 /// A shell that fails sooner than this keeps its pane open, so the error can be read.
 priv const FAILED_START_NS: u64 = 2_000_000_000
@@ -64,7 +66,7 @@ fn Pane.open(mut io: Io, id: u32, conf: Config, cwd: str, cols: u16, rows: u16, 
         else if conf.command.len() > 0 { conf.command.clone() }
         else { default_shell() }
     let how = Launch {
-        command: if conf.shell_integration { with_integration(command) } else { command.clone() }
+        command: if conf.shell_integration { with_integration(command, conf.powershell_tab_suggestions) } else { command.clone() }
         resolved_app: resolved_app.clone()
         cwd: if is_dir(cwd) { cwd.clone() } else { "" }
         env: shell_env(command, conf.shell_integration)
@@ -94,23 +96,28 @@ fn Pane.say(mut p: Pane, text: str) needs { ghostty.Lib } {
 
 fn Pane.alive(p: Pane) -> bool { p.child is .Some(_) }
 
-fn Pane.close(move p: Pane) needs { Win, ghostty.Lib } {
-    if p.child is .Some(_) { match move p.child { .Some(c) => c.close(), .None => {} } }
+fn Pane.close(move p: Pane, now: u64) needs { Win, ghostty.Lib } {
+    // A shell that has not attached to its console yet never hears that the console closed, and would
+    // stay behind with no window.
+    let starting = now < p.started_ns + STARTING_NS
+    if p.child is .Some(_) { match move p.child { .Some(c) => { if starting { c.end() }; c.close() }, .None => {} } }
     p.term.close()
 }
 
 /// Sends whatever is queued in `outbox`, one block at a time so bytes cannot be reordered.
 fn Pane.flush(mut p: Pane, mut io: Io) needs { Win } {
     if p.writing || p.outbox_pos >= p.outbox.len() { return }
-    let h: u64 = if p.child is .Some(c) { c.input } else { p.outbox.clear(); p.outbox_pos = 0; return }
+    let h: u64 = if p.child is .Some(c) { c.input } else { p.reset_outbox(); return }
     let n = io.write(p.id, h, p.outbox.view_range(p.outbox_pos, p.outbox.len()))
-    if n == 0 { p.outbox.clear(); p.outbox_pos = 0; return }
+    if n == 0 { p.reset_outbox(); return }
     p.writing = true
     p.outbox_pos += n
-    if p.outbox_pos >= p.outbox.len() {
-        p.outbox.clear()
-        p.outbox_pos = 0
-    }
+    if p.outbox_pos >= p.outbox.len() { p.reset_outbox() }
+}
+
+fn Pane.reset_outbox(mut p: Pane) {
+    if p.outbox.len() > BLOCK_CAP { p.outbox = std.bytes.Bytes.new() } else { p.outbox.clear() }
+    p.outbox_pos = 0
 }
 
 /// Fits the grid to `area`. The shell hears about it later, through `tell_size`.
@@ -204,7 +211,7 @@ fn Pane.take_output(mut p: Pane, data: [u8], now: u64) -> bool needs { ghostty.L
 fn Pane.ready_ns(p: Pane) -> u64 {
     if p.screen.rows.len() == 0 { return 0 }
     let update = if p.held_ns != 0 { p.held_ns + HOLD_NS } else { 0 }
-    let repaint = if p.hidden_ns != 0 { p.hidden_ns + REPAINT_NS } else { 0 }
+    let repaint = if p.hidden_ns != 0 { p.hidden_ns + p.repaint_ns } else { 0 }
     let clear = if p.cleared_ns != 0 { p.cleared_ns + CLEAR_NS } else { 0 }
     std.num.max<u64>(clear, std.num.max<u64>(update, repaint))
 }

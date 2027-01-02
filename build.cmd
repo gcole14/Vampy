@@ -2,14 +2,17 @@
 rem Builds dist\vampy.exe and the files that must travel with it.
 rem   build             build only
 rem   build test        check and test first
+rem   build benchmark   also measure dist\vampy.exe and save dist\benchmark-<version>.csv
 rem   build installer   also build dist\Vampy-Setup-<version>.exe (needs Inno Setup 6)
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 set "DO_TEST=0"
 set "DO_INSTALLER=0"
+set "DO_BENCH=0"
 for %%A in (%*) do (
     if /i "%%~A"=="test" set "DO_TEST=1"
     if /i "%%~A"=="installer" set "DO_INSTALLER=1"
+    if /i "%%~A"=="benchmark" set "DO_BENCH=1"
 )
 where blood >nul 2>nul || set "PATH=%LOCALAPPDATA%\Programs\Blood\bin;%PATH%"
 set "PATH=%CD%\ghostty\vendor\bin;%PATH%"
@@ -25,6 +28,10 @@ copy /y LICENSE dist\LICENSE.txt >nul || exit /b 1
 xcopy /y /i /e /q licenses dist\licenses >nul || exit /b 1
 xcopy /y /i /e /q vampy\assets\fonts dist\fonts >nul || exit /b 1
 echo Done: %CD%\dist\vampy.exe
+
+if "%DO_BENCH%"=="1" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools\benchmark.ps1 -Stress || exit /b 1
+)
 
 if "%DO_INSTALLER%"=="1" (
     set "APP_VERSION="
